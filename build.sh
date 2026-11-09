@@ -78,6 +78,7 @@ BUILD_BOTH=false
 BUILD_DIR=build
 EXTRA_BINARY=
 BUILD_DEBUG=false
+BUILD_PROFILE=false
 BUILD_PODULES=true
 PODULES_EXPLICIT=false
 CLEAN_ONLY=false
@@ -104,6 +105,7 @@ for arg in "$@"; do
 		--interpreter|-i) BUILD_INTERPRETER=true ;;
 		--both) BUILD_BOTH=true ;;
 		--debug|-g) BUILD_DEBUG=true ;;
+		--profile) BUILD_PROFILE=true ;;
 		--deb|-d) BUILD_DEB=true ;;
 		--zip|-z) BUILD_ZIP=true ;;
 		--cross-arm64) FORCE_CROSS_ARM64=true; LINUX_ARCH=arm64 ;;
@@ -118,6 +120,7 @@ for arg in "$@"; do
 			echo "  --interpreter, -i   Build interpreter instead of dynarec"
 			echo "  --both              Build and ship both: recompiler and interpreter"
 			echo "  --debug, -g         Debug build"
+			echo "  --profile           Release build plus debug info, for perf and gdb"
 			echo "  --deb, -d           Create .deb package"
 			echo "  --zip, -z           Create .tar.gz in releases/linux/"
 			echo "  --no-podules        Skip the guest ROMs under riscos-progs/"
@@ -211,6 +214,12 @@ cmake_common_args() {
 		echo -DCMAKE_BUILD_TYPE=Debug
 	else
 		echo -DCMAKE_BUILD_TYPE=Release
+	fi
+	# Debug info without touching the optimiser, so a profile and a gdb session
+	# describe the binary that actually ships.
+	if [ "$BUILD_PROFILE" = true ]; then
+		echo "-DCMAKE_C_FLAGS=-g -fno-omit-frame-pointer"
+		echo "-DCMAKE_CXX_FLAGS=-g -fno-omit-frame-pointer"
 	fi
 	# This is the release script, so a build that quietly cannot reach a USB
 	# device is a broken release rather than a lesser one. Set
