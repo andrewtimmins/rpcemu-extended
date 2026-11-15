@@ -579,6 +579,35 @@ struct arphdr
 	uint32_t		ar_tip	;		/* target IP address		*/
 } __attribute__((packed));
 
+/* Remember which guest MAC an address on the virtual network belongs to. */
+static void guest_arp_learn(Slirp *slirp, uint32_t ip, const uint8_t *mac)
+{
+    unsigned i;
+
+    if (ip == 0 ||
+        (ip & slirp->vnetwork_mask.s_addr) != slirp->vnetwork_addr.s_addr)
+        return;
+    for (i = 0; i < SLIRP_GUEST_ARP; i++) {
+        if (slirp->guest_arp[i].ip == ip) {
+            memcpy(slirp->guest_arp[i].mac, mac, ETH_ALEN);
+            return;
+        }
+    }
+    i = slirp->guest_arp_next++ % SLIRP_GUEST_ARP;
+    slirp->guest_arp[i].ip = ip;
+    memcpy(slirp->guest_arp[i].mac, mac, ETH_ALEN);
+}
+
+static const uint8_t *guest_arp_find(Slirp *slirp, uint32_t ip)
+{
+    unsigned i;
+
+    for (i = 0; i < SLIRP_GUEST_ARP; i++)
+        if (slirp->guest_arp[i].ip == ip && ip != 0)
+            return slirp->guest_arp[i].mac;
+    return NULL;
+}
+
 static void arp_input(Slirp *slirp, const uint8_t *pkt, int pkt_len)
 {
     struct ethhdr *eh = (struct ethhdr *)pkt;
@@ -592,6 +621,7 @@ static void arp_input(Slirp *slirp, const uint8_t *pkt, int pkt_len)
     ar_op = ntohs(ah->ar_op);
     switch(ar_op) {
     case ARPOP_REQUEST:
+        guest_arp_learn(slirp, ah->ar_sip, ah->ar_sha);
         if ((ah->ar_tip & slirp->vnetwork_mask.s_addr) ==
             slirp->vnetwork_addr.s_addr) {
             if (ah->ar_tip == slirp->vnameserver_addr.s_addr ||
@@ -651,6 +681,12 @@ void slirp_input(Slirp *slirp, const uint8_t *pkt, int pkt_len)
         arp_input(slirp, pkt, pkt_len);
         break;
     case ETH_P_IP:
+        if (pkt_len >= ETH_HLEN + 20) {
+            uint32_t src;
+
+            memcpy(&src, pkt + ETH_HLEN + 12, 4);
+            guest_arp_learn(slirp, src, pkt + ETH_ALEN);
+        }
         m = m_get(slirp);
         if (!m)
             return;
@@ -712,7 +748,10 @@ void if_encap(Slirp *slirp, const uint8_t *ip_data, int ip_data_len)
         slirp->client_ipaddr = iph->ip_dst;
         slirp_output(slirp->opaque, arp_req, sizeof(arp_req));
     } else {
-        memcpy(eh->h_dest, slirp->client_ethaddr, ETH_ALEN);
+        const struct ip *iph = (const struct ip *)ip_data;
+        const uint8_t *dest = guest_arp_find(slirp, iph->ip_dst.s_addr);
+
+        memcpy(eh->h_dest, dest ? dest : slirp->client_ethaddr, ETH_ALEN);
         memcpy(eh->h_source, special_ethaddr, ETH_ALEN - 4);
         /* XXX: not correct */
         memcpy(&eh->h_source[2], &slirp->vhost_addr, 4);
