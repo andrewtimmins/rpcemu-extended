@@ -194,7 +194,8 @@ void EmulatorPanel::ApplyMouseCursor(const wxCursor &cursor)
 void EmulatorPanel::UpdateMouseCursor()
 {
 	if (mouse_captured) {
-		SetCursor(wxCursor(wxCURSOR_BLANK));
+		/* Both windows, or the GL canvas keeps showing the host arrow. */
+		ApplyMouseCursor(wxCursor(wxCURSOR_BLANK));
 		return;
 	}
 
@@ -1170,11 +1171,12 @@ void EmulatorPanel::OnMouseMove(wxMouseEvent &event)
 			dy = (dy * host_ysize_) / scaled_y_;
 		}
 		if (captured_pointer_debug_wanted()) {
-			rpclog("MOUSEDBG ev=%d,%d mid=%d,%d raw=%d,%d sent=%d,%d host=%dx%d scaled=%dx%d off=%d,%d full=%d scaling=%d moves=%lu recentres=%lu\n",
+			rpclog("MOUSEDBG ev=%d,%d mid=%d,%d raw=%d,%d sent=%d,%d host=%dx%d scaled=%dx%d off=%d,%d full=%d scaling=%d moves=%lu recentres=%lu rebases=%lu\n",
 			       event.GetX(), event.GetY(), middle.x, middle.y, rawdx, rawdy, dx, dy,
 			       host_xsize_, host_ysize_, scaled_x_, scaled_y_, offset_x_, offset_y_,
 			       full_screen_, display_scaling_,
-			       captured_pointer_.moves, captured_pointer_.recentres);
+			       captured_pointer_.moves, captured_pointer_.recentres,
+			       captured_pointer_.rebases);
 		}
 		if (captured_pointer_debug_wanted()) {
 			ReportCapturedPointerRate();
@@ -1309,6 +1311,11 @@ void EmulatorPanel::OnEnterWindow(wxMouseEvent &event)
 	FocusPanel();
 	last_mouse_x_ = -1;
 	last_mouse_y_ = -1;
+	/* A captured pointer that got out - Wayland will not confine it - comes
+	   back wherever it is; that is not movement. */
+	if (mouse_captured) {
+		captured_pointer_begin(&captured_pointer_, event.GetX(), event.GetY());
+	}
 	UpdateMouseCursor();
 	event.Skip();
 }
