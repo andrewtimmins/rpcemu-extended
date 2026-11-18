@@ -150,29 +150,6 @@ cp15_tlb_flush(void)
 	}
 }
 
-static void
-cp15_vaddr_reset(void)
-{
-	int c;
-
-	int m;
-
-	for (m = 0; m < 2; m++) {
-		for (c = 0; c < VADDR_RING_SIZE; c++) {
-			if (vraddrls[m][c] != 0xFFFFFFFF) {
-				vraddrl_mode[m][vraddrls[m][c]] = 0xFFFFFFFF;
-				vraddrls[m][c] = 0xFFFFFFFF;
-				vraddrphys[m][c] = 0xFFFFFFFF;
-			}
-			if (vwaddrls[m][c] != 0xFFFFFFFF) {
-				vwaddrl_mode[m][vwaddrls[m][c]] = 0xFFFFFFFF;
-				vwaddrls[m][c] = 0xFFFFFFFF;
-				vwaddrphys[m][c] = 0xFFFFFFFF;
-			}
-		}
-	}
-}
-
 /**
  * Invalidate fast-map entries, read and write, for the given region of physical
  * addresses.
@@ -283,7 +260,7 @@ cp15_tlb_flush_all(void)
 {
 	clearmemcache();
 	cp15_tlb_flush();
-	cp15_vaddr_reset();
+	mem_vaddr_reset();
 	flushes++;
 }
 
