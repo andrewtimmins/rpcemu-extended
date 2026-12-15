@@ -135,6 +135,11 @@ static struct {
 	int	cursor_unlinked_x;	/**< If cursor and mouse pointer are unlinked the X position of the cursor */
 	int	cursor_unlinked_y;	/**< If cursor and mouse pointer are unlinked the Y position of the cursor */
 
+	int	xeig;			/**< X eigenfactor learned from the full-screen bounding box (valid if eig_xsize matches) */
+	int	yeig;			/**< Y eigenfactor learned from the full-screen bounding box (valid if eig_ysize matches) */
+	int	eig_xsize;		/**< VIDC X size (pixels) that xeig was learned for, 0 if unknown */
+	int	eig_ysize;		/**< VIDC Y size (pixels) that yeig was learned for, 0 if unknown */
+
 	struct {			/**< Mouse bounding box, defined with OS_Word 21, 1, values are in OS units */
 		int16_t	left;
 		int16_t	right;
@@ -259,6 +264,10 @@ keyboard_reset(void)
 	/* Mousehack reset */
 	mouse_hack.pointer = 0;
 	mouse_hack.cursor_linked = 1;
+	mouse_hack.xeig = 0;
+	mouse_hack.yeig = 0;
+	mouse_hack.eig_xsize = 0;
+	mouse_hack.eig_ysize = 0;
 }
 
 static uint8_t
@@ -917,6 +926,77 @@ keyboard_key_release(const uint8_t *scan_codes)
 /* Mousehack functions */
 
 /**
+ * Try to learn the eigenfactors of the current screen mode from the mouse
+ * bounding box. RISC OS sets the box to the whole screen on a mode change,
+ * i.e. (0,0)-((xsize << xeig) - 1, (ysize << yeig) - 1). Boxes that don't
+ * match (e.g. during a window drag) are ignored.
+ */
+static void
+mouse_learn_eig(void)
+{
+	int xsize = vidc_get_xsize();
+	int ysize = vidc_get_ysize();
+	int e;
+
+	if (mouse_hack.boundbox.left != 0 || mouse_hack.boundbox.bottom != 0) {
+		return;
+	}
+
+	for (e = 0; e <= 4 && xsize > 0; e++) {
+		if (((xsize << e) - 1) == mouse_hack.boundbox.right) {
+			mouse_hack.xeig = e;
+			mouse_hack.eig_xsize = xsize;
+			break;
+		}
+	}
+	for (e = 0; e <= 4 && ysize > 0; e++) {
+		if (((ysize << e) - 1) == mouse_hack.boundbox.top) {
+			mouse_hack.yeig = e;
+			mouse_hack.eig_ysize = ysize;
+			break;
+		}
+	}
+}
+
+/**
+ * Work out the eigenfactors (OS units per pixel = 1 << eig) of the current
+ * screen mode. RPCEmu emulates hardware and so doesn't know the mode's real
+ * eigenfactors; they are learned from the full-screen pointer bounding box.
+ * Until then, fall back to the old guess of eig 1, or eig 2 where the host
+ * display is doubled.
+ */
+static void
+mouse_get_eig(int *xeig, int *yeig)
+{
+	int double_x;
+	int double_y;
+
+	vidc_get_doublesize(&double_x, &double_y);
+
+	if (mouse_hack.eig_xsize != vidc_get_xsize() || mouse_hack.eig_ysize != vidc_get_ysize()) {
+		/* Screen size changed, or state was just restored: look again */
+		mouse_learn_eig();
+	}
+
+	*xeig = double_x ? 2 : 1;
+	*yeig = double_y ? 2 : 1;
+
+	if (mouse_hack.eig_xsize != 0 && mouse_hack.eig_xsize == vidc_get_xsize()) {
+		*xeig = mouse_hack.xeig;
+	}
+	if (mouse_hack.eig_ysize != 0 && mouse_hack.eig_ysize == vidc_get_ysize()) {
+		*yeig = mouse_hack.yeig;
+	}
+}
+
+/** Shift left for s >= 0, right for s < 0 */
+static inline int
+mouse_shift(int v, int s)
+{
+	return (s >= 0) ? (v << s) : (v >> -s);
+}
+
+/**
  * Given OS Units for X and Y convert to position within host display
  *
  * @param osx OS unit coordinate
@@ -927,8 +1007,8 @@ keyboard_key_release(const uint8_t *scan_codes)
 static void
 mouse_osunits_to_host(int osx, int osy, int *x, int *y)
 {
-	int32_t xeig = 1;
-	int32_t yeig = 1;
+	int xeig;
+	int yeig;
 	int double_x;
 	int double_y;
 
@@ -937,13 +1017,7 @@ mouse_osunits_to_host(int osx, int osy, int *x, int *y)
 
 	/* Are we doubling up any directions in the host display? */
 	vidc_get_doublesize(&double_x, &double_y);
-
-	if (double_x) {
-		xeig = 2;
-	}
-	if (double_y) {
-		yeig = 2;
-	}
+	mouse_get_eig(&xeig, &yeig);
 
 	*x = osx >> xeig;
 	*y = (((vidc_get_ysize() - 1) << yeig) - osy) >> yeig;
@@ -960,8 +1034,8 @@ mouse_osunits_to_host(int osx, int osy, int *x, int *y)
 static void
 mouse_get_osxy(int *x, int *y, int *osx, int *osy)
 {
-	int32_t xeig = 1;
-	int32_t yeig = 1;
+	int xeig;
+	int yeig;
 	int double_x;
 	int double_y;
 	int host_x; /* host mouse position after placed inside bounding box */
@@ -975,15 +1049,12 @@ mouse_get_osxy(int *x, int *y, int *osx, int *osy)
 
 	/* Are we doubling up any directions in the host display? */
 	vidc_get_doublesize(&double_x, &double_y);
+	mouse_get_eig(&xeig, &yeig);
 
-	if (double_x) {
-		xeig = 2;
-	}
-	if (double_y) {
-		yeig = 2;
-	}
-
-	*osx = lmouse_x << 1;
+	/* Host pixels -> OS units: 1 << (eig - doubling) OS units per host pixel
+	   (the usual 2 per host pixel for eig 1 undoubled, or eig 2 doubled, but
+	   1 per host pixel for EX0 EY0 modes) */
+	*osx = mouse_shift(lmouse_x, xeig - (double_x ? 1 : 0));
 	if (*osx > mouse_hack.boundbox.right) {
 		*osx = mouse_hack.boundbox.right;
 	}
@@ -992,7 +1063,7 @@ mouse_get_osxy(int *x, int *y, int *osx, int *osy)
 	}
 	*x = *osx >> xeig;
 
-	*osy = ((vidc_get_ysize() -1) << yeig) - (lmouse_y << 1);
+	*osy = ((vidc_get_ysize() -1) << yeig) - mouse_shift(lmouse_y, yeig - (double_y ? 1 : 0));
 	if (*osy < mouse_hack.boundbox.bottom) {
 		*osy = mouse_hack.boundbox.bottom;
 	}
@@ -1174,7 +1245,8 @@ mouse_hack_osmouse(void)
 	int32_t temp_x;
 	int32_t temp_y;
 	uint32_t buttons = 0;
-	int32_t yeig = 1;
+	int xeig;
+	int yeig;
 	int double_x;
 	int double_y;
 
@@ -1182,9 +1254,10 @@ mouse_hack_osmouse(void)
 
 	/* Are we doubling up any directions in the host display? */
 	vidc_get_doublesize(&double_x, &double_y);
+	mouse_get_eig(&xeig, &yeig);
 
 	/* Mouse X coordinate */
-	temp_x = mouse.x << 1;
+	temp_x = mouse_shift(mouse.x, xeig - (double_x ? 1 : 0));
 	if (temp_x > mouse_hack.boundbox.right) {
 		temp_x = mouse_hack.boundbox.right;
 	}
@@ -1194,10 +1267,7 @@ mouse_hack_osmouse(void)
 	arm.reg[0] = (uint32_t) temp_x;
 
 	/* Mouse Y coordinate */
-	if (double_y) {
-		yeig = 2;
-	}
-	temp_y = (vidc_get_ysize() << yeig) - (mouse.y << 1);
+	temp_y = (vidc_get_ysize() << yeig) - mouse_shift(mouse.y, yeig - (double_y ? 1 : 0));
 	if (temp_y < mouse_hack.boundbox.bottom) {
 		temp_y = mouse_hack.boundbox.bottom;
 	}
@@ -1251,6 +1321,8 @@ mouse_hack_osword_21_1(uint32_t a)
 	mouse_hack.boundbox.bottom = mem_read8(a + 3) | (mem_read8(a + 4) << 8);
 	mouse_hack.boundbox.right  = mem_read8(a + 5) | (mem_read8(a + 6) << 8);
 	mouse_hack.boundbox.top    = mem_read8(a + 7) | (mem_read8(a + 8) << 8);
+
+	mouse_learn_eig();
 }
 
 /**
@@ -1389,6 +1461,10 @@ keyboard_loadstate(FILE *f)
 
 	kcallback = savestate_read_i32(f);
 	mcallback = savestate_read_i32(f);
+
+	/* Eigenfactors are not saved: re-learn them from the restored bounding box */
+	mouse_hack.eig_xsize = 0;
+	mouse_hack.eig_ysize = 0;
 
 	mouse.dx = 0;
 	mouse.dy = 0;
