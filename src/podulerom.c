@@ -51,6 +51,23 @@ const char podulerom_description[] = "RPCEmu Support";
 static podule *self = NULL;
 static uint8_t message[2];
 static int enable = 0;
+static int pending = 0;	/* a message not yet acknowledged */
+
+/* The interrupt line is a waiting message gated by the enable: switching the
+   interrupt off drops it, and back on with the message still unacknowledged
+   raises it again. */
+static void
+podulerom_update_irq(void)
+{
+	if (self == NULL) {
+		return;
+	}
+	if (pending && enable) {
+		podule_irq_raise(self);
+	} else {
+		podule_irq_lower(self);
+	}
+}
 
 /**
  *
@@ -89,10 +106,12 @@ podulerom_write8(podule *p, PoduleIoType io_type, uint32_t addr, uint8_t val)
 	if (io_type == PODULE_IO_TYPE_IOC) {
 		switch (addr & 0x3ffc) {
 		case 0: // Interrupt clear
-			podule_irq_lower(p);
+			pending = 0;
+			podulerom_update_irq();
 			break;
 		case 4: // Enable
 			enable = (val != 0);
+			podulerom_update_irq();
 			break;
 		}
 	}
@@ -145,6 +164,7 @@ podulerom_reset(void)
 	                 NULL, NULL);
 
 	enable = 0;
+	pending = 0;
 	memset(message, 0, sizeof(message));
 }
 
@@ -348,5 +368,6 @@ podulerom_mouse_wheel_change(int dy)
 	}
 
 	// Generate IRQ
-	podule_irq_raise(self);
+	pending = 1;
+	podulerom_update_irq();
 }
