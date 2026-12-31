@@ -48,6 +48,7 @@ void callbackide(void);
 /* Bits of 'atastat' */
 #define ERR_STAT		0x01
 #define DRQ_STAT		0x08 /* Data request */
+#define SEEK_STAT		0x10 /* Device seek complete (DSC) */
 #define READY_STAT		0x40
 #define BUSY_STAT		0x80
 #define DRQ_READY_STAT		(DRQ_STAT | READY_STAT)
@@ -1020,6 +1021,24 @@ void writeide(uint16_t addr, uint8_t val)
         //fatal("Bad IDE write %04X %02X\n", addr, val);
 }
 
+/**
+ * The status register as the selected drive reports it.
+ *
+ * A hard disc sets DSC (seek complete) whenever it is not busy: its heads are
+ * on track, and hosts may check for it alongside DRDY. ATAPI gives bit 4
+ * another meaning (SERV), so the CD-ROM's status is left as it is.
+ */
+static uint8_t
+ide_status(void)
+{
+        uint8_t stat = IDE_R.atastat;
+
+        if (ide_drive_is_hdd(ide.drive) && !(stat & BUSY_STAT)) {
+                stat |= SEEK_STAT;
+        }
+        return stat;
+}
+
 uint8_t readide(uint16_t addr)
 {
         const uint8_t *idebufferb = (const uint8_t *) ide.buffer;
@@ -1066,13 +1085,13 @@ uint8_t readide(uint16_t addr)
                 if (!IDE_DRIVE_PRESENT(ide)) {
                         return 0x00; /* No device selected / not present */
                 }
-                return IDE_R.atastat;
+                return ide_status();
 
         case 0x3F6: /* Alternate Status */
                 if (!IDE_DRIVE_PRESENT(ide)) {
                         return 0x00;
                 }
-                return IDE_R.atastat;
+                return ide_status();
         }
 	//fatal("Bad IDE read %04X\n", addr);
 	return 0;
