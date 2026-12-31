@@ -142,6 +142,7 @@ int idecallback = 0;
 static void callreadcd(void);
 static inline int ide_drive_is_hdd(int drive);
 static void atapicommand(void);
+static int atapi_allocation_length(void);
 static void ide_next_sector(void);
 
 /*
@@ -1050,6 +1051,15 @@ uint16_t readidew(void)
                 {
                         callreadcd();
                 }
+                else if (ide.command == WIN_PACKETCMD)
+                {
+                        /* Data phase over: the drive moves to the status
+                           phase and interrupts, as READ CD's last block
+                           does through callreadcd(). */
+                        IDE_R.atastat = BUSY_STAT;
+                        ide.packetstatus=2;
+                        idecallback=20;
+                }
                 else
                 {
                         IDE_R.atastat = READY_STAT;
@@ -1314,10 +1324,25 @@ void callbackide(void)
                 else if (ide.packetstatus==2)
                 {
                         IDE_R.atastat = READY_STAT;
+                        IDE_R.secount = 3; /* Interrupt reason: CoD | IO, status phase */
                         ide_irq_raise();
                 }
                 else if (ide.packetstatus==3)
                 {
+                        const int alloc = atapi_allocation_length();
+
+                        if (alloc >= 0 && ide.packlen > alloc) {
+                                ide.packlen = alloc;
+                                IDE_R.cylinder = (uint16_t) alloc;
+                        }
+                        if (ide.packlen == 0) {
+                                /* Nothing wanted: straight to status */
+                                IDE_R.atastat = READY_STAT;
+                                IDE_R.secount = 3;
+                                ide.packetstatus = 0xFF;
+                                ide_irq_raise();
+                                return;
+                        }
                         IDE_R.atastat = DRQ_READY_STAT;
 //                        rpclog("Recieve data packet!\n");
                         ide_irq_raise();
@@ -1386,6 +1411,33 @@ void atapi_discchanged(void)
         ide.discchanged=1;
 }
 
+/* The command packet being executed: the reply overwrites it in ide.buffer,
+   but the allocation length is still needed when the data phase starts. */
+static uint8_t atapi_cdb[12];
+
+/**
+ * The most data the host will accept for the current command, from the
+ * allocation length in its packet; -1 for a command without one. A drive never
+ * sends more than this - the host's buffer is that size, and a host that drains
+ * the surplus in word reads can be left a fragment it was never written for.
+ */
+static int
+atapi_allocation_length(void)
+{
+	switch (atapi_cdb[0]) {
+	case GPCMD_REQUEST_SENSE:
+	case GPCMD_INQUIRY:
+		return atapi_cdb[4];
+	case GPCMD_READ_SUBCHANNEL:
+	case GPCMD_READ_TOC_PMA_ATIP:
+	case GPCMD_READ_HEADER:
+	case GPCMD_MODE_SENSE_10:
+		return (atapi_cdb[7] << 8) | atapi_cdb[8];
+	default:
+		return -1;
+	}
+}
+
 static void atapicommand(void)
 {
         uint8_t *idebufferb = (uint8_t *) ide.buffer;
@@ -1394,6 +1446,7 @@ static void atapicommand(void)
         int msf;
         int pos=0;
         ide_activity_increment();
+        memcpy(atapi_cdb, idebufferb, sizeof(atapi_cdb));
 //        rpclog("New ATAPI command %02X\n",idebufferb[0]);
                 msf=idebufferb[1]&2;
 
