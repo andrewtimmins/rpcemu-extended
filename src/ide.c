@@ -85,6 +85,9 @@ void callbackide(void);
 #define GPCMD_PAUSE_RESUME		0x4b
 #define GPCMD_PLAY_AUDIO_12		0xa5
 #define GPCMD_READ_CD			0xbe
+#define GPCMD_READ_10			0x28
+#define GPCMD_READ_CDVD_CAPACITY	0x25
+#define GPCMD_PREVENT_ALLOW_MEDIUM_REMOVAL 0x1e
 #define GPCMD_READ_HEADER		0x44
 #define GPCMD_READ_SUBCHANNEL		0x42
 #define GPCMD_READ_TOC_PMA_ATIP		0x43
@@ -1486,6 +1489,31 @@ atapi_allocation_length(void)
 	}
 }
 
+/**
+ * Start a data read of 2048-byte blocks: the first block now, the rest one per
+ * data phase through callreadcd().
+ *
+ * @param lba   First block
+ * @param count Number of blocks
+ */
+static void
+atapi_start_read(uint32_t lba, int count)
+{
+        ide.cdlen = count;
+        ide.cdpos = (int) lba;
+        atapi->readsector((uint8_t *) ide.buffer, ide.cdpos);
+
+        ide.cdpos++;
+        ide.cdlen--;
+        if (ide.cdlen>=0) ide.packetstatus=6;
+        else              ide.packetstatus=3;
+        IDE_R.cylinder=2048;
+        IDE_R.secount=2;
+        ide.pos=0;
+        idecallback=60;
+        ide.packlen=2048;
+}
+
 static void atapicommand(void)
 {
         uint8_t *idebufferb = (uint8_t *) ide.buffer;
@@ -1584,20 +1612,58 @@ static void atapicommand(void)
                         rpclog("More than 1 sector!\n");
                         fatal("IDE: unhandled READ HEADER in MSF mode");
                 }*/
-                ide.cdlen=(idebufferb[6]<<16)|(idebufferb[7]<<8)|idebufferb[8];
-                ide.cdpos=(idebufferb[2]<<24)|(idebufferb[3]<<16)|(idebufferb[4]<<8)|idebufferb[5];
-//                rpclog("Read at %08X %08X\n",ide.cdpos,ide.cdpos*2048);
-                atapi->readsector(idebufferb,ide.cdpos);
+                atapi_start_read((idebufferb[2]<<24)|(idebufferb[3]<<16)|(idebufferb[4]<<8)|idebufferb[5],
+                                 (idebufferb[6]<<16)|(idebufferb[7]<<8)|idebufferb[8]);
+                return;
 
-                ide.cdpos++;
-                ide.cdlen--;
-                if (ide.cdlen>=0) ide.packetstatus=6;
-                else              ide.packetstatus=3;
-                IDE_R.cylinder=2048;
+        case GPCMD_READ_10:
+                if (!atapi->ready()) { atapi_notready(); return; }
+                if (idebufferb[7] == 0 && idebufferb[8] == 0) {
+                        ide.packetstatus=2; /* Nothing to transfer */
+                        idecallback=50;
+                        return;
+                }
+                atapi_start_read((idebufferb[2]<<24)|(idebufferb[3]<<16)|(idebufferb[4]<<8)|idebufferb[5],
+                                 (idebufferb[7]<<8)|idebufferb[8]);
+                return;
+
+        case GPCMD_READ_CDVD_CAPACITY: {
+                /* Last block and block size, from the lead-out in the TOC */
+                uint8_t toc[512];
+                uint32_t leadout = 0;
+                const int toclen = atapi->readtoc(toc, 0, 0);
+
+                if (!atapi->ready()) { atapi_notready(); return; }
+                for (c = 4; c + 8 <= toclen; c += 8) {
+                        if (toc[c + 2] == 0xaa) {
+                                leadout = ((uint32_t) toc[c + 4] << 24) | ((uint32_t) toc[c + 5] << 16) |
+                                          ((uint32_t) toc[c + 6] << 8) | toc[c + 7];
+                        }
+                }
+                if (leadout == 0) {
+                        atapi_notready();
+                        return;
+                }
+                leadout--;
+                idebufferb[0] = (uint8_t) (leadout >> 24);
+                idebufferb[1] = (uint8_t) (leadout >> 16);
+                idebufferb[2] = (uint8_t) (leadout >> 8);
+                idebufferb[3] = (uint8_t) leadout;
+                idebufferb[4] = 0; idebufferb[5] = 0;
+                idebufferb[6] = 2048 >> 8; idebufferb[7] = 2048 & 0xff;
+                ide.packetstatus=3;
+                IDE_R.cylinder=8;
                 IDE_R.secount=2;
                 ide.pos=0;
                 idecallback=60;
-                ide.packlen=2048;
+                ide.packlen=8;
+                return;
+        }
+
+        case GPCMD_PREVENT_ALLOW_MEDIUM_REMOVAL:
+                /* Nothing to lock: accept it */
+                ide.packetstatus=2;
+                idecallback=50;
                 return;
                 
         case GPCMD_READ_HEADER:
