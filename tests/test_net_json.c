@@ -39,6 +39,15 @@
 Config config;
 unsigned char network_hwaddr[6] = { 0x06, 0x02, 0x03, 0x04, 0x05, 0x06 };
 
+/* No emulated NIC in this test: nothing is its */
+int
+network_device_frame_is_for_us(const uint8_t *frame, int len)
+{
+	(void) frame;
+	(void) len;
+	return 0;
+}
+
 int
 network_nat_inject_packet(const uint8_t *pkt, int pkt_len)
 {

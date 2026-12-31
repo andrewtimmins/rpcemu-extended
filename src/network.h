@@ -62,6 +62,16 @@ int network_macaddress_parse(const char *macaddress, uint8_t hwaddr[6]);
 extern podule *network_poduleinfo;
 extern unsigned char network_hwaddr[6];
 
+/* A NIC emulated in the machine, with a MAC of its own: frames for that MAC
+   (and every group frame) are handed to rx as they arrive, on the emulator
+   thread, and network_device_tx() puts a complete frame on the wire. One
+   device at a time. */
+typedef void (*network_device_rx_fn)(void *opaque, const uint8_t *frame, size_t len);
+void network_device_attach(const uint8_t mac[6], network_device_rx_fn rx, void *opaque);
+void network_device_detach(void);
+void network_device_tx(const uint8_t *frame, size_t len);
+int network_device_frame_is_for_us(const uint8_t *frame, int len);
+
 /// The subset of a RISC OS Mbuf that we're interested in
 struct ro_mbuf_part {
 	uint32_t	m_next;
