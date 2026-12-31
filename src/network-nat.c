@@ -651,6 +651,16 @@ void
 network_nat_setirqstatus(uint32_t address)
 {
 	nat.irq_status = address;
+
+	/* A driver deregistering has stopped listening: drop what was waiting for
+	   it, and the interrupt that announced it, so the card goes quiet. */
+	if (address == 0) {
+		nat.buffer_len = 0;
+		nat.pkt_queue_head = 0;
+		nat.pkt_queue_tail = 0;
+		nat.pkt_queue_count = 0;
+		network_irq_lower();
+	}
 }
 
 /**
