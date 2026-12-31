@@ -498,6 +498,11 @@ mem_phys_read32(uint32_t addr)
 
 			switch (bank) {
 			case 0:
+				/* 03000000-0300ffff is the expansion cards' MEMC space,
+				   16KB a slot for slots 0-3; IOMD is at 03200000. */
+				if ((addr & 0xff0000) == 0) {
+					return podules_read16((addr >> 14) & 3, PODULE_IO_TYPE_MEMC, addr & 0x3fff);
+				}
 				/* IOMD Registers */
 				return iomd_read(addr);
 			case 1:
@@ -654,6 +659,11 @@ mem_phys_read8(uint32_t addr)
 
 			switch (bank) {
 			case 0:
+				/* 03000000-0300ffff is the expansion cards' MEMC space,
+				   16KB a slot for slots 0-3; IOMD is at 03200000. */
+				if ((addr & 0xff0000) == 0) {
+					return podules_read8((addr >> 14) & 3, PODULE_IO_TYPE_MEMC, addr & 0x3fff);
+				}
 				/* IOMD Registers */
 				return iomd_read(addr);
 			case 1:
@@ -1250,6 +1260,12 @@ mem_phys_write32(uint32_t addr, uint32_t val)
 
 			switch (bank) {
 			case 0:
+				/* 03000000-0300ffff is the expansion cards' MEMC space,
+				   16KB a slot for slots 0-3; IOMD is at 03200000. */
+				if ((addr & 0xff0000) == 0) {
+					podules_write16((addr >> 14) & 3, PODULE_IO_TYPE_MEMC, addr & 0x3fff, val >> 16);
+					return;
+				}
 				iomd_write(addr, val);
 				return;
 			case 1:
@@ -1416,6 +1432,12 @@ mem_phys_write8(uint32_t addr, uint8_t val)
 
 			switch (bank) {
 			case 0:
+				/* 03000000-0300ffff is the expansion cards' MEMC space,
+				   16KB a slot for slots 0-3; IOMD is at 03200000. */
+				if ((addr & 0xff0000) == 0) {
+					podules_write8((addr >> 14) & 3, PODULE_IO_TYPE_MEMC, addr & 0x3fff, val);
+					return;
+				}
 				iomd_write(addr, val);
 				return;
 			case 1:
