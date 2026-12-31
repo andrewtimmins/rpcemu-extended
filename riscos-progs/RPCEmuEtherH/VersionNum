@@ -1,0 +1,12 @@
+# RPCEmuEtherH module version, in the RISC OS VersionNum style.
+#
+# The Makefile turns this into version.inc, which supplies the module's help
+# string. Bump both fields together when the module changes.
+#
+# The date is deliberate rather than a true build stamp, as with the other
+# modules here: the assembled module is committed as podules/etherh/rpcemuetherh,ffa
+# and only rebuilt when someone runs build.sh. Override with
+# `make MODULE_DATE="..."`.
+
+Module_MajorVersion	0.01
+Module_Date		31 Dec 2026

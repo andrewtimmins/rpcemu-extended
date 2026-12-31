@@ -46,7 +46,11 @@
 #define ETHERH_MANUFACTURER	0x0046	/* i-Cubed */
 #define ETHERH_PRODUCT		0x00ec	/* EtherH 600 */
 
-#define ROM_SIZE		256
+/* Read one byte per word, so the 16KB of the card's IOC space holds 4KB */
+#define ROM_SIZE		4096
+
+/* The start-up module the card carries, as the real card carries its driver */
+#define ROM_MODULE		"podules/etherh/rpcemuetherh,ffa"
 #define RAM_SIZE		0x8000
 
 #define MEMC_REGS		0x0800
@@ -92,6 +96,7 @@
 #define MIN_FRAME	60
 
 static const podule_callbacks_t *podule_callbacks;
+static char podule_path[512];
 
 typedef struct etherh_t {
 	podule_t *podule;
@@ -515,13 +520,61 @@ etherh_write_w(podule_t *podule, podule_io_type type, uint32_t addr, uint16_t va
 	etherh_write_b(podule, type, addr, (uint8_t) val);
 }
 
-/* The identity: Acorn-conformant, chunk directory present, 8 bits wide */
+/* A chunk directory entry: type, 24-bit size, 32-bit offset into the ROM */
+static void
+etherh_rom_chunk(etherh_t *e, uint32_t entry, uint8_t type, uint32_t size, uint32_t offset)
+{
+	e->rom[entry] = type;
+	e->rom[entry + 1] = (uint8_t) size;
+	e->rom[entry + 2] = (uint8_t) (size >> 8);
+	e->rom[entry + 3] = (uint8_t) (size >> 16);
+	e->rom[entry + 4] = (uint8_t) offset;
+	e->rom[entry + 5] = (uint8_t) (offset >> 8);
+	e->rom[entry + 6] = (uint8_t) (offset >> 16);
+	e->rom[entry + 7] = (uint8_t) (offset >> 24);
+}
+
+/* Load the start-up module at offset, returning its word-aligned size, or 0 */
+static uint32_t
+etherh_load_module(etherh_t *e, uint32_t offset)
+{
+	char fn[sizeof(podule_path) + sizeof(ROM_MODULE)];
+	FILE *f;
+	long len;
+	size_t got;
+
+	snprintf(fn, sizeof(fn), "%s%s", podule_path, ROM_MODULE);
+	f = fopen(fn, "rb");
+	if (f == NULL) {
+		return 0;
+	}
+	if (fseek(f, 0, SEEK_END) != 0 || (len = ftell(f)) <= 0 ||
+	    (unsigned long) len > ROM_SIZE - offset || fseek(f, 0, SEEK_SET) != 0) {
+		fclose(f);
+		return 0;
+	}
+	got = fread(e->rom + offset, 1, (size_t) len, f);
+	fclose(f);
+	if (got != (size_t) len) {
+		memset(e->rom + offset, 0, (size_t) len);
+		return 0;
+	}
+	return ((uint32_t) len + 3) & ~3u;
+}
+
+/*
+ * The identity: Acorn-conformant, chunk directory present, 8 bits wide. The
+ * directory has the description and, when it can be loaded, the start-up
+ * module, and ends with a zero entry.
+ */
 static void
 etherh_build_rom(etherh_t *e)
 {
+	const uint32_t dir = 16;
+	uint32_t base = dir + 3 * 8;
+	uint32_t entry = dir;
 	char desc[48];
-	uint32_t base = 32;
-	size_t len;
+	uint32_t len;
 
 	memset(e->rom, 0, sizeof(e->rom));
 	e->rom[1] = 0x01;			/* chunk directories present */
@@ -532,13 +585,16 @@ etherh_build_rom(etherh_t *e)
 
 	snprintf(desc, sizeof(desc), "EtherH 600 (%02x:%02x:%02x:%02x:%02x:%02x)",
 	         e->mac[0], e->mac[1], e->mac[2], e->mac[3], e->mac[4], e->mac[5]);
-	len = strlen(desc) + 1;
+	len = (uint32_t) strlen(desc) + 1;
 	memcpy(e->rom + base, desc, len);
+	etherh_rom_chunk(e, entry, 0xf5, len, base);	/* device data: description */
+	entry += 8;
+	base += (len + 3) & ~3u;
 
-	/* Chunk 0xf5, the description; the directory ends with a zero entry */
-	e->rom[16] = 0xf5;
-	e->rom[17] = (uint8_t) len;
-	e->rom[20] = (uint8_t) base;
+	len = etherh_load_module(e, base);
+	if (len != 0) {
+		etherh_rom_chunk(e, entry, 0x81, len, base);	/* RISC OS module */
+	}
 }
 
 /* The card's own MAC: the machine's, with bit 6 of the fourth byte flipped,
@@ -629,7 +685,7 @@ static const podule_header_t etherh_podule_header = {
 const podule_header_t *
 etherh_probe(const podule_callbacks_t *callbacks, char *path)
 {
-	(void) path;
+	snprintf(podule_path, sizeof(podule_path), "%s", path != NULL ? path : "");
 	podule_callbacks = callbacks;
 	return &etherh_podule_header;
 }

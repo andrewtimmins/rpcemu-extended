@@ -496,6 +496,22 @@ build_podules() {
 		echo "✓ Network driver copied to netroms/"
 	fi
 
+	# RPCEmuEtherH is carried in the emulated EtherH card's own ROM, so it goes
+	# in podules/etherh/, where that card (src/podules/etherh.c) loads it by
+	# name, not in poduleroms/.
+	local etherh_dir="riscos-progs/RPCEmuEtherH"
+	if [ -d "$etherh_dir" ]; then
+		echo "Building RPCEmuEtherH start-up module..."
+		(
+			cd "$etherh_dir"
+			make clean
+			make AS=arm-linux-gnueabi-as LD=arm-linux-gnueabi-ld OBJCOPY=arm-linux-gnueabi-objcopy
+			mkdir -p "$SCRIPT_DIR/podules/etherh"
+			cp -f rpcemuetherh,ffa "$SCRIPT_DIR/podules/etherh/"
+		)
+		echo "✓ EtherH start-up module copied to podules/etherh/"
+	fi
+
 	# The graphics card's display driver goes in gfxroms/, NOT poduleroms/: it
 	# is carried in that card's own ROM, and poduleroms/ is scanned into the
 	# general-purpose expansion card, which would present the module twice.
