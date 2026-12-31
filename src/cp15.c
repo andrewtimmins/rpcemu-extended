@@ -136,6 +136,8 @@ static int icache = 0;
 #define CP15_FAULT_PERMISSION_PAGE	0xf
 
 
+static void cp15_section_tlb_flush(void);
+
 static void
 cp15_tlb_flush(void)
 {
@@ -232,6 +234,7 @@ cp15_reset(CPUModel cpu_model)
 	prog32 = (cp15.ctrl & CP15_CTRL_PROG32) != 0;
 
         memset(tlbcache, 0xff, 0x100000 * sizeof(uint32_t));
+	cp15_section_tlb_flush();
         memset(tlbcache2, 0xff, TLBCACHESIZE * sizeof(uint32_t));
         tlbcachepos=0;
 	/* Both privilege levels, and by the array rather than through the pointer:
@@ -254,6 +257,30 @@ cp15_init(void)
 
 static uint32_t *tlbram;
 static uint32_t tlbrammask;
+
+/*
+ * Section descriptors the TLB still holds, one per megabyte.
+ *
+ * A real ARM's TLB caches a section as a single entry covering the whole
+ * megabyte, and keeps using it after the descriptor in memory changes, until
+ * the OS flushes the TLB. The per-page cache above cannot stand in for that: it
+ * only knows the 4KB pages actually touched, so the first touch of another page
+ * in the section walks the table again and sees the new descriptor.
+ *
+ * Only the descriptor is held. Domain and permissions are checked against it on
+ * every use, as the hardware does, so a Domain Access Control change needs no
+ * flush here. Cleared on the architectural TLB flushes, a new TTB and reset -
+ * not by cp15_tlb_flush_all(), which RPCEmu also calls for its own bookkeeping.
+ */
+#define SECTION_TLB_SIZE 64
+static uint32_t section_tlb_mb[SECTION_TLB_SIZE];
+static uint32_t section_tlb_fld[SECTION_TLB_SIZE];
+
+static void
+cp15_section_tlb_flush(void)
+{
+	memset(section_tlb_mb, 0xff, sizeof(section_tlb_mb));
+}
 
 static void
 cp15_tlb_flush_all(void)
@@ -424,6 +451,7 @@ cp15_write(uint32_t opcode, uint32_t val)
 			tlbrammask = 0x7ffffff >> 2;
 			break;
 		}
+		cp15_section_tlb_flush();
 		cp15_tlb_flush_all();
 		resetcodeblocks();
 		return;
@@ -446,10 +474,12 @@ cp15_write(uint32_t opcode, uint32_t val)
 		case CPUModel_ARM7500FE:
 			switch (crn) {
 			case 5: /* TLB Flush */
+				cp15_section_tlb_flush();
 				cp15_tlb_flush_all();
 				break;
 
 			case 6: /* TLB Purge */
+				cp15_section_tlb_flush();
 				cp15_tlb_flush_all();
 				break;
 			}
@@ -488,6 +518,7 @@ cp15_write(uint32_t opcode, uint32_t val)
 
 	case 8: /* TLB Operations (ARMv4) */
 		if (cp15.cpu_model == CPUModel_SA110 || cp15.cpu_model == CPUModel_ARM810) {
+			cp15_section_tlb_flush();
 			if (opc2 == 0) {
 				/* TLB Flush */
 				cp15_tlb_flush_all();
@@ -624,9 +655,21 @@ translateaddress2(uint32_t addr, int rw, int prefetch)
 
 	tlbs++;
 
-	/* Fetch first-level descriptor */
-	fld_addr = cp15.translation_table | ((addr >> 18) & ~3u);
-	fld = tlbram[(fld_addr >> 2) & tlbrammask];
+	/* Fetch first-level descriptor - from the TLB if it still holds this
+	   megabyte as a section (see section_tlb_mb) */
+	const uint32_t mb = addr >> 20;
+	const uint32_t slot = mb & (SECTION_TLB_SIZE - 1);
+
+	if (section_tlb_mb[slot] == mb) {
+		fld = section_tlb_fld[slot];
+	} else {
+		fld_addr = cp15.translation_table | ((addr >> 18) & ~3u);
+		fld = tlbram[(fld_addr >> 2) & tlbrammask];
+		if ((fld & 3) == 2) {
+			section_tlb_mb[slot] = mb;
+			section_tlb_fld[slot] = fld;
+		}
+	}
 	domain = (fld >> 5) & 0xf;
 
 	switch (fld & 3) {
@@ -915,6 +958,7 @@ cp15_loadstate(FILE *f)
 	cp15.domain_access_control = savestate_read_u32(f);
 	cp15.fault_status = savestate_read_u32(f);
 	cp15.fault_address = savestate_read_u32(f);
+	cp15_section_tlb_flush();
 
 	dcache = cp15.ctrl & CP15_CTRL_CACHE;
 	icache = cp15.ctrl & CP15_CTRL_ICACHE;
