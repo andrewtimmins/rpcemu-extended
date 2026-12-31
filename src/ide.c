@@ -650,40 +650,73 @@ ide_next_sector(void)
  * @param fh Open file handle
  * @param d drive number
  */
+/**
+ * Read a FileCore boot block from an image and return its disc record's
+ * geometry, if the block is genuine: its check byte must match and the sector
+ * size be one FileCore uses. Anything else at that offset - another
+ * filesystem's data, say - is not a disc record and must not set the geometry.
+ *
+ * @param fh   Open file handle
+ * @param base Image offset of the 512-byte boot block
+ * @param spt  Set to the sectors per track
+ * @param hpc  Set to the heads
+ * @param log2_sec_size Set to log2 of the sector size
+ * @return Non-zero if a valid boot block was found
+ */
+static int
+ide_image_read_boot_block(FILE *fh, off64_t base, int *spt, int *hpc, int *log2_sec_size)
+{
+	uint8_t bb[512];
+	unsigned check = 0;
+	int i;
+
+	if (fseeko64(fh, base, SEEK_SET) != 0 || fread(bb, sizeof(bb), 1, fh) != 1) {
+		return 0;
+	}
+
+	/* FileCore's boot block check: a sum with end-around carry, from the
+	   last data byte down to the first */
+	for (i = 510; i >= 0; i--) {
+		check = (check & 0xff) + (check >> 8) + bb[i];
+	}
+	if ((check & 0xff) != bb[511]) {
+		return 0;
+	}
+
+	/* The disc record is at &1C0 in the boot block */
+	*log2_sec_size = bb[0x1c0];
+	*spt = bb[0x1c1];
+	*hpc = bb[0x1c2];
+	return *log2_sec_size >= 8 && *log2_sec_size <= 10 && *spt != 0 && *hpc != 0;
+}
+
+/**
+ * Given an open harddisc image, attempt to use a heuristic to determine
+ * if the image is one of the 'bugged' (offset by 512 bytes/1 sector)
+ * and also fill in the sectors per track and heads per cylinder values from
+ * the image file (or use defaults if not valid)
+ *
+ * @param fh Open file handle
+ * @param d drive number
+ */
 static void
 ide_image_set_spt_hpc_skip512(FILE *fh, int d)
 {
-	int log2_sec_size;
+	int log2_sec_size = 0;
 
 	ide.skip512[d] = 0;
 
-	// Check Wrong Offset first
-	fseeko64(fh, 0xfc0, SEEK_SET);
-	log2_sec_size = getc(ide.hdfile[d]);
-	ide.spt[d] = getc(ide.hdfile[d]);
-	ide.hpc[d] = getc(ide.hdfile[d]);
-
-	if ((ide.spt[d] == 0 || ide.spt[d] == EOF)
-	    || (ide.hpc[d] == 0 || ide.hpc[d] == EOF))
-	{
-		// Check the correct offset
-		fseeko64(ide.hdfile[d], 0xdc0, SEEK_SET);
-		log2_sec_size = getc(ide.hdfile[d]);
-		ide.spt[d] = getc(ide.hdfile[d]);
-		ide.hpc[d] = getc(ide.hdfile[d]);
-		if ((ide.spt[d] == 0 || ide.spt[d] == EOF)
-		    || (ide.hpc[d] == 0 || ide.hpc[d] == EOF))
-		{
-			// Nothing found at either location, set
-			// sensible defaults
-			ide.spt[d] = 63;
-			ide.hpc[d] = 16;
-		}
-	} else {
+	if (ide_image_read_boot_block(fh, 0xe00, &ide.spt[d], &ide.hpc[d], &log2_sec_size)) {
+		/* Boot block one sector late: a 'bugged' image */
 		ide.skip512[d] = 1;
+	} else if (!ide_image_read_boot_block(fh, 0xc00, &ide.spt[d], &ide.hpc[d], &log2_sec_size)) {
+		/* No FileCore disc here: sensible defaults */
+		ide.spt[d] = 63;
+		ide.hpc[d] = 16;
 	}
-	rpclog("IDE: drive %d: log2_sec_size %d, spt %d, hpc %d\n",
-	    d, log2_sec_size, ide.spt[d], ide.hpc[d]);
+	rpclog("IDE: drive %d: log2_sec_size %d, spt %d, hpc %d%s\n",
+	    d, log2_sec_size, ide.spt[d], ide.hpc[d],
+	    ide.skip512[d] ? " (image offset by one sector)" : "");
 }
 
 static int
