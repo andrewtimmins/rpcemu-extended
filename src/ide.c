@@ -435,10 +435,22 @@ ide_identify(int drive)
 		sectors = 0x0FFFFFFFU;
 	}
 
+	/* The cylinders that fit the image, as a real drive reports. A host that
+	   trusts CHS over the LBA count otherwise sees 65535 cylinders - 32GB -
+	   whatever the image holds. */
+	uint32_t cylinders = sectors / (uint32_t) (hpc * spt);
+	if (cylinders > 65535) {
+		cylinders = 65535;
+	}
+	if (cylinders == 0) {
+		cylinders = 1;
+	}
+	const uint32_t chs_sectors = cylinders * (uint32_t) (hpc * spt);
+
 	/* Word 0: fixed ATA device */
 	ide.buffer[0] = 0x0040;
 	/* Legacy CHS translation geometry */
-	ide.buffer[1] = 65535; /* Cylinders */
+	ide.buffer[1] = (uint16_t) cylinders;
 	ide.buffer[3] = hpc;   /* Heads */
 	ide.buffer[6] = spt;   /* Sectors per track */
 	ide_padstr((char *) (ide.buffer + 10), "", 20); /* Serial Number */
@@ -450,10 +462,10 @@ ide_identify(int drive)
 	/* Validity bits for words 54-70 and 88 */
 	ide.buffer[53] = 0x0007;
 	ide.buffer[54] = hpc;
-	ide.buffer[55] = 0; /* Current cylinders - translation */
+	ide.buffer[55] = (uint16_t) cylinders; /* Current cylinders */
 	ide.buffer[56] = spt;
-	ide.buffer[57] = (uint16_t) (sectors & 0xFFFF);
-	ide.buffer[58] = (uint16_t) ((sectors >> 16) & 0xFFFF);
+	ide.buffer[57] = (uint16_t) (chs_sectors & 0xFFFF); /* Current CHS capacity */
+	ide.buffer[58] = (uint16_t) ((chs_sectors >> 16) & 0xFFFF);
 	/* Current and total addressable sectors in LBA mode (28-bit) */
 	ide.buffer[60] = (uint16_t) (sectors & 0xFFFF);
 	ide.buffer[61] = (uint16_t) ((sectors >> 16) & 0xFFFF);
