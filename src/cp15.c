@@ -481,7 +481,9 @@ cp15_write(uint32_t opcode, uint32_t val)
 		if ((crm & 1) && (opc2 == 0)) {
 			resetcodeblocks();
 		}
-		pccache = 0xffffffff;
+		/* The two instructions after the flush are already in the
+		   pipeline, so they still come from the old mapping. */
+		pccache_hold = 2;
 		return;
 
 	case 8: /* TLB Operations (ARMv4) */

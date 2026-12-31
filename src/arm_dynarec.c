@@ -85,6 +85,7 @@ static int unpredictable_count = 1000; ///< Limit logging of unpredictable instr
 #include "arm_common.h"
 
 uint32_t pccache;
+int pccache_hold;
 static const uint32_t *pccache2;
 
 /**
@@ -465,6 +466,7 @@ arm_reset(CPUModel cpu_model)
         arm.reg[16] = SUPERVISOR | 0xd0;
         arm.mode = SUPERVISOR;
         pccache=0xFFFFFFFF;
+        pccache_hold = 0;
 	if (cpu_model == CPUModel_SA110 || cpu_model == CPUModel_ARM810) {
 		arm.r15_diff = 0;
 		arm.abort_base_restored = 1;
@@ -993,7 +995,10 @@ int
 arm_exec(void)
 {
 	for (linecyc = 256; linecyc >= 0; linecyc--) {
-		if (arm_interpret_only || !isblockvalid(PC) || debugger_hook_active) {
+		/* A pending pccache_hold is interpreted too: a block compiled from
+		   the held page would outlive the hold under the same virtual PC. */
+		if (arm_interpret_only || !isblockvalid(PC) || debugger_hook_active ||
+		    pccache_hold != 0) {
 			// Interpret block
 			if ((PC >> 12) != pccache) {
 				pccache = PC >> 12;
@@ -1017,6 +1022,10 @@ arm_exec(void)
 					}
 				}
 
+				/* This fetch is one the pipeline already held; the last
+				   of them releases the page once it has run. */
+				const int hold_ends = pccache_hold != 0 && --pccache_hold == 0;
+
 				if ((opcode & 0x0e000000) == 0x0a000000) { blockend = 1; } /* Always end block on branches */
 				if ((opcode & 0x0c000000) == 0x0c000000) { blockend = 1; } /* And SWIs and copro stuff */
 				if (!(opcode & 0x0c000000) && (RD == 15)) { blockend = 1; } /* End if R15 can be modified */
@@ -1033,6 +1042,10 @@ arm_exec(void)
 				// if ((opcode & 0x0c000000) == 0x0c000000) blockend = 1; /* And SWIs and copro stuff */
 				arm.reg[15] += 4;
 				if ((PC & 0xffc) == 0) {
+					blockend = 1;
+				}
+				if (hold_ends) {
+					pccache = 0xffffffff;
 					blockend = 1;
 				}
 				inscount++;
