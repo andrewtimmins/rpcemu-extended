@@ -100,6 +100,7 @@ void callbackide(void);
 #define GPMODE_CDROM_PAGE		0x0d
 #define GPMODE_CAPABILITIES_PAGE	0x2a
 #define GPMODE_ALL_PAGES		0x3f
+#define GPMODE_AUDIO_CTL_PAGE		0x0e
 
 /* ATAPI Sense Keys */
 #define SENSE_NONE		0
@@ -109,6 +110,7 @@ void callbackide(void);
 
 /* ATAPI Additional Sense Codes */
 #define ASC_ILLEGAL_OPCODE		0x20
+#define ASC_INVALID_FIELD_IN_CDB	0x24
 #define ASC_MEDIUM_MAY_HAVE_CHANGED	0x28
 #define ASC_MEDIUM_NOT_PRESENT		0x3a
 
@@ -530,6 +532,33 @@ ide_atapi_mode_sense(uint32_t pos)
 	buf[pos++] = 0; /* Drive digital format */
 	buf[pos++] = 0; /* Reserved */
 	buf[pos++] = 0; /* Reserved */
+
+	return pos;
+}
+
+/**
+ * Write the CD Audio Control mode page (&0E) into the ATAPI buffer: audio
+ * channel 0 to port 0 and channel 1 to port 1, both at full volume, which is
+ * what a drive reports before anyone has set it. Kept out of the "all pages"
+ * reply so that reply stays as RISC OS has always seen it.
+ *
+ * @param pos Offset in the buffer to write the page
+ * @return Offset after the page
+ */
+static uint32_t
+ide_atapi_mode_sense_audio(uint32_t pos)
+{
+	uint8_t *buf = (uint8_t *) ide.buffer;
+
+	buf[pos++] = GPMODE_AUDIO_CTL_PAGE;
+	buf[pos++] = 0x0e;	/* Page length */
+	buf[pos++] = 0x04;	/* IMMED */
+	buf[pos++] = 0; buf[pos++] = 0; buf[pos++] = 0;	/* Reserved */
+	buf[pos++] = 0; buf[pos++] = 0;	/* Obsolete */
+	buf[pos++] = 1; buf[pos++] = 0xff;	/* Port 0: channel 0, full volume */
+	buf[pos++] = 2; buf[pos++] = 0xff;	/* Port 1: channel 1, full volume */
+	buf[pos++] = 0; buf[pos++] = 0;	/* Port 2: muted */
+	buf[pos++] = 0; buf[pos++] = 0;	/* Port 3: muted */
 
 	return pos;
 }
@@ -1388,6 +1417,25 @@ abort_cmd:
   There are a couple of bugs in the CD audio handling.
   */
 
+/**
+ * Fail the current packet command with CHECK CONDITION, sense ILLEGAL REQUEST.
+ *
+ * @param asc Additional Sense Code saying what was wrong
+ */
+static void atapi_illegal_request(uint8_t asc)
+{
+        IDE_R.atastat = READY_STAT | ERR_STAT;    /*CHECK CONDITION*/
+        IDE_R.error = (SENSE_ILLEGAL_REQUEST << 4) | ABRT_ERR;
+        if (ide.discchanged) {
+                IDE_R.error |= MCR_ERR;
+        }
+        ide.discchanged=0;
+        ide.sense_key = SENSE_ILLEGAL_REQUEST;
+        ide.asc = asc;
+        ide.packetstatus=0x80;
+        idecallback=50;
+}
+
 static void atapi_notready(void)
 {
         /*SENSE/ASC/ASCQ*/
@@ -1521,7 +1569,7 @@ static void atapicommand(void)
                 rpclog("Packet data :\n");
                 for (c=0;c<12;c++)
                     rpclog("%02X\n",idebufferb[c]);
-                fatal("IDE: unhandled READ CD flags (see log)");
+                fatal("IDE: unhandled track in READ TOC (see log)");
                 
         case GPCMD_READ_CD:
                 if (!atapi->ready()) { atapi_notready(); return; }
@@ -1529,7 +1577,7 @@ static void atapicommand(void)
                 if (idebufferb[9]!=0x10)
                 {
                         rpclog("Bad flags bits %02X\n",idebufferb[9]);
-                        fatal("IDE: unhandled READ CD sector count (see log)");
+                        fatal("IDE: unhandled READ CD flags (see log)");
                 }
 /*                if (idebufferb[6] || idebufferb[7] || (idebufferb[8]!=1))
                 {
@@ -1557,7 +1605,7 @@ static void atapicommand(void)
                 if (msf)
                 {
                         rpclog("Read Header MSF!\n");
-                        fatal("IDE: unhandled MODE SENSE page (not 3F, see log)");
+                        fatal("IDE: unhandled READ HEADER in MSF mode");
                 }
                 for (c=0;c<4;c++) idebufferb[c+4]=idebufferb[c+2];
                 idebufferb[0]=1; /*2048 bytes user data*/
@@ -1571,24 +1619,41 @@ static void atapicommand(void)
                 ide.packlen=8;
                 return;
                 
-        case GPCMD_MODE_SENSE_10:
+        case GPCMD_MODE_SENSE_10: {
+                /* Page code only: bits 7:6 select current/changeable/
+                   default/saved values, which this drive reports alike. */
+                const uint8_t page = idebufferb[2] & 0x3f;
+
                 if (!atapi->ready()) { atapi_notready(); return; }
-                if (idebufferb[2] != GPMODE_ALL_PAGES)
+                if (page != GPMODE_ALL_PAGES && page != GPMODE_AUDIO_CTL_PAGE &&
+                    page != GPMODE_R_W_ERROR_PAGE && page != GPMODE_CDROM_PAGE &&
+                    page != GPMODE_CAPABILITIES_PAGE)
                 {
-                        rpclog("Bad mode sense - not 3F\n");
-                        rpclog("Packet data :\n");
-                        for (c=0;c<12;c++)
-                            rpclog("%02X\n",idebufferb[c]);
-                        fatal("IDE: unhandled READ SUBCHANNEL request (see log)");
+                        atapi_illegal_request(ASC_INVALID_FIELD_IN_CDB);
+                        return;
                 }
-                len=(idebufferb[8]|(idebufferb[7]<<8));
-//                rpclog("Mode sense! %i\n",len);
-                for (c=0;c<len;c++) idebufferb[c]=0;
+                memset(idebufferb, 0, 512);
                 /*Set mode parameter header - bytes 0 & 1 are data length (filled out later),
                   byte 2 is media type*/
                 idebufferb[2]=1; /*120mm data CD-ROM*/
 
-                len = ide_atapi_mode_sense(8);
+                if (page == GPMODE_ALL_PAGES) {
+                        len = ide_atapi_mode_sense(8);
+                } else if (page == GPMODE_AUDIO_CTL_PAGE) {
+                        len = ide_atapi_mode_sense_audio(8);
+                } else {
+                        /* One page: build them all after the header, then
+                           keep only the one asked for */
+                        const int end = (int) ide_atapi_mode_sense(8);
+                        int p = 8;
+
+                        while (p < end && (idebufferb[p] & 0x3f) != page) {
+                                p += 2 + idebufferb[p + 1];
+                        }
+                        len = 2 + idebufferb[p + 1];
+                        memmove(&idebufferb[8], &idebufferb[p], (size_t) len);
+                        len += 8;
+                }
 
                 idebufferb[0]=len>>8;
                 idebufferb[1]=len&255;
@@ -1604,6 +1669,7 @@ static void atapicommand(void)
                 ide.packlen=len;
 //        rpclog("Sending packet\n");
         return;
+        }
 
         case GPCMD_MODE_SELECT_10:
                 if (!atapi->ready()) { atapi_notready(); return; }
@@ -1652,7 +1718,7 @@ static void atapicommand(void)
                         for (c=0;c<12;c++)
                             rpclog("%02X\n",idebufferb[c]);
                         arm_dump();
-                        fatal("IDE: unhandled ATAPI command (see log)");
+                        fatal("IDE: unhandled READ SUBCHANNEL format (see log)");
                 }
                 pos=0;
                 idebufferb[pos++]=0;
