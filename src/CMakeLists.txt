@@ -65,6 +65,7 @@ set(RPCEMU_CORE_SOURCES
     podules/aka16.c
     podules/aka12.c
     podules/lark.c
+    podules/etherh.c
     podules/common/n16550.c
     podules/common/scc2691.c
     podules/common/6522.c

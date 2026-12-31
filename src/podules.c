@@ -102,6 +102,7 @@ extern const podule_header_t *midimax_probe(const podule_callbacks_t *callbacks,
 extern const podule_header_t *aka16_probe(const podule_callbacks_t *callbacks, char *path);
 extern const podule_header_t *aka12_probe(const podule_callbacks_t *callbacks, char *path);
 extern const podule_header_t *lark_probe(const podule_callbacks_t *callbacks, char *path);
+extern const podule_header_t *etherh_probe(const podule_callbacks_t *callbacks, char *path);
 
 static const podule_header_t *(*internal_podules[])(const podule_callbacks_t *callbacks, char *path) =
 {
@@ -110,6 +111,7 @@ static const podule_header_t *(*internal_podules[])(const podule_callbacks_t *ca
 	aka16_probe,
 	aka12_probe,
 	lark_probe,
+	etherh_probe,
 };
 #define NR_INTERNAL_PODULES (sizeof(internal_podules) / sizeof(internal_podules[0]))
 
