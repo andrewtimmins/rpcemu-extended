@@ -32,7 +32,8 @@
  *                         select (reads back set: the link is always up)
  *
  * Packet RAM is pages 0x00-0x7f. The MAC address is in the description chunk,
- * "EtherH 600 (xx:xx:xx:xx:xx:xx)", which is where the card's drivers read it.
+ * "i-Cubed EtherLan 600 (xx:xx:xx:xx:xx:xx)", which is where the card's
+ * drivers read it.
  */
 
 #include <stdint.h>
@@ -69,6 +70,13 @@
 #define CR_RD_WRITE	0x10
 #define CR_RD_SEND	0x18
 #define CR_PS_SHIFT	6
+
+/* AT/LANTIC Mode Configuration Register B */
+#define MCRB_PHYS			0x03
+#define MCRB_PHYS_TPI			0x00
+#define MCRB_PHYS_TPI_LOW_SQUELCH	0x03
+#define MCRB_GDLINK			0x04
+#define MCRB_BE				0x20
 
 /* Interrupt status */
 #define ISR_PRX		0x01
@@ -117,6 +125,12 @@ typedef struct etherh_t {
 	uint8_t tsr, rsr;
 	uint8_t par[6];
 	uint8_t mar[8];
+
+	/* DP83905 AT/LANTIC configuration registers, hidden behind page 0's
+	   0x0a and 0x0b: a read there returns them, and a write straight after
+	   that read sets them. cfg_armed holds the register so armed, or 0. */
+	uint8_t mcra, mcrb;
+	unsigned cfg_armed;
 
 	int irq;
 } etherh_t;
@@ -177,6 +191,7 @@ etherh_dma_read(etherh_t *e)
 {
 	const uint8_t val = e->ram[e->rsar & (RAM_SIZE - 1)];
 
+	e->cfg_armed = 0;
 	if (e->rbcr != 0) {
 		etherh_dma_step(e);
 	}
@@ -186,6 +201,7 @@ etherh_dma_read(etherh_t *e)
 static void
 etherh_dma_write(etherh_t *e, uint8_t val)
 {
+	e->cfg_armed = 0;
 	if (e->rbcr != 0) {
 		e->ram[e->rsar & (RAM_SIZE - 1)] = val;
 		etherh_dma_step(e);
@@ -248,11 +264,27 @@ etherh_write_cr(etherh_t *e, uint8_t val)
 	etherh_update_irq(e);
 }
 
+/* MCRB as read: GDLINK reads 1 in a twisted-pair mode, where the emulated
+   link is always good, and 0 in the AUI modes; no bus error is recorded */
+static uint8_t
+etherh_mcrb_read(const etherh_t *e)
+{
+	const unsigned phys = e->mcrb & MCRB_PHYS;
+	const int tpi = phys == MCRB_PHYS_TPI || phys == MCRB_PHYS_TPI_LOW_SQUELCH;
+
+	return (uint8_t) ((e->mcrb & ~(MCRB_GDLINK | MCRB_BE)) | (tpi ? MCRB_GDLINK : 0));
+}
+
 static uint8_t
 etherh_reg_read(etherh_t *e, unsigned reg)
 {
 	const unsigned page = e->cr >> CR_PS_SHIFT;
 
+	e->cfg_armed = 0;
+	if (page == 0 && (reg == 0x0a || reg == 0x0b)) {
+		e->cfg_armed = reg;
+		return reg == 0x0a ? e->mcra : etherh_mcrb_read(e);
+	}
 	if (reg == 0) {
 		return e->cr;
 	}
@@ -295,7 +327,18 @@ static void
 etherh_reg_write(etherh_t *e, unsigned reg, uint8_t val)
 {
 	const unsigned page = e->cr >> CR_PS_SHIFT;
+	const unsigned armed = e->cfg_armed;
 
+	e->cfg_armed = 0;
+	if (armed != 0 && page == 0 && reg == armed) {
+		if (reg == 0x0a) {
+			e->mcra = val;
+		} else {
+			/* GDLINK and BE read back status, not what was written */
+			e->mcrb = (uint8_t) (val & ~(MCRB_GDLINK | MCRB_BE));
+		}
+		return;
+	}
 	if (reg == 0) {
 		etherh_write_cr(e, val);
 		return;
@@ -573,7 +616,7 @@ etherh_build_rom(etherh_t *e)
 	const uint32_t dir = 16;
 	uint32_t base = dir + 3 * 8;
 	uint32_t entry = dir;
-	char desc[48];
+	char desc[64];
 	uint32_t len;
 
 	memset(e->rom, 0, sizeof(e->rom));
@@ -583,7 +626,10 @@ etherh_build_rom(etherh_t *e)
 	e->rom[5] = ETHERH_MANUFACTURER & 0xff;
 	e->rom[6] = ETHERH_MANUFACTURER >> 8;
 
-	snprintf(desc, sizeof(desc), "EtherH 600 (%02x:%02x:%02x:%02x:%02x:%02x)",
+	/* The drivers take the MAC from after the '('. RISC OS's looks for it no
+	   earlier than the 17th character, so the name in front is long enough
+	   to put it there. */
+	snprintf(desc, sizeof(desc), "i-Cubed EtherLan 600 (%02x:%02x:%02x:%02x:%02x:%02x)",
 	         e->mac[0], e->mac[1], e->mac[2], e->mac[3], e->mac[4], e->mac[5]);
 	len = (uint32_t) strlen(desc) + 1;
 	memcpy(e->rom + base, desc, len);
