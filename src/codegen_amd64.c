@@ -441,7 +441,8 @@ initcodeblock(uint32_t l)
 	/* vwaddrl/vraddrl are pointers to the current privilege level's maps, so
 	   the block loads their current value rather than a baked-in array address.
 	   Safe to do once per block: MSR/MRS are not recompiled and exceptions leave
-	   the block, so privilege cannot change part way through one. */
+	   the block, so privilege cannot change part way through one, and
+	   endblock() will not chain across a change. */
 	addbyte(0x49); addbyte(0xbe); addptr64(&vwaddrl);    // MOVABS $&vwaddrl,%r14
 	addbyte(0x4d); addbyte(0x8b); addbyte(0x36);         // MOV (%r14),%r14
 	addbyte(0x49); addbyte(0xbd); addptr64(&vraddrl);    // MOVABS $&vraddrl,%r13
@@ -2034,6 +2035,18 @@ endblock(uint32_t opcode)
 
 	addbyte(0x41); addbyte(0xf7); addbyte(0x47); addbyte(offsetof(ARMState, event)); addlong(0xff); // TESTL $0xff,arm.event
 	gen_x86_jump(CC_NZ, 0);
+
+	/*
+	 * The block's map pointers (%r13, %r14) were loaded by the prologue,
+	 * which a chained block skips. A block that changes mode on its way out -
+	 * MOVS PC, LDM ^, MSR - would otherwise chain into code running at the new
+	 * privilege level with the old level's maps: the slow path for every page
+	 * only the new level may read, and the fast path for pages it may not. Stop
+	 * chaining instead, so the successor is entered through its prologue. The
+	 * two maps are switched together, so testing one covers both.
+	 */
+	addbyte(0x4c); addbyte(0x3b); addbyte(0x2d); addrip(&vraddrl);	// CMP vraddrl(%rip),%r13
+	gen_x86_jump(CC_NE, 0);							// privilege changed -> exit
 
 	/*
 	 * jit_chain_next(), open-coded: every block ends here, and the call cost

@@ -313,6 +313,7 @@ static inline void a64_lsr_x_imm(int d, int a, int sh) { addword(0xD3400000u | (
 /* Memory-access encoders. */
 static inline void a64_rorv(int d, int a, int m) { addword(0x1AC02C00u | (m << 16) | (a << 5) | d); } /* ROR Wd,Wn,Wm */
 static inline void a64_ldr_w_regoff(int t, int nn, int m) { addword(0xB8606800u | (m << 16) | (nn << 5) | t); } /* LDR Wt,[Xn,Xm] */
+static inline void a64_cmp_x(int nn, int m) { addword(0xEB00001Fu | (m << 16) | (nn << 5)); } /* CMP Xn,Xm */
 static inline void a64_ldr_w_reg_lsl2(int t, int nn, int m) { addword(0xB8607800u | (m << 16) | (nn << 5) | t); } /* LDR Wt,[Xn,Xm,LSL#2] */
 static inline void a64_str_w_regoff(int t, int nn, int m) { addword(0xB8206800u | (m << 16) | (nn << 5) | t); } /* STR Wt,[Xn,Xm] */
 static inline void a64_strb_regoff(int t, int nn, int m) { addword(0x38206800u | (m << 16) | (nn << 5) | t); } /* STRB Wt,[Xn,Xm] */
@@ -523,7 +524,8 @@ initcodeblock(uint32_t l)
 	/* vwaddrl/vraddrl are pointers to the current privilege level's maps, so
 	   load their current value rather than a baked-in array address. Once per
 	   block is enough: MSR/MRS are not recompiled and exceptions leave the
-	   block, so privilege cannot change part way through one. */
+	   block, so privilege cannot change part way through one, and endblock()
+	   will not chain across a change. */
 	a64_load_imm64(A64_VWP, (uintptr_t) &vwaddrl);
 	a64_ldr_x_imm(A64_VWP, A64_VWP, 0);
 	a64_load_imm64(A64_VRP, (uintptr_t) &vraddrl);
@@ -1494,6 +1496,20 @@ endblock(uint32_t opcode)
 	a64_subs_w_imm(A64_X10, A64_X10, 1);
 	a64_str_w(A64_X10, A64_X9, 0);
 	a64_b_cond_to(A64_CC_MI, 0);			/* linecyc < 0 -> exit */
+
+	/*
+	 * The block's map pointers (x21, x22) were loaded by the prologue,
+	 * which a chained block skips. A block that changes mode on its way out -
+	 * MOVS PC, LDM ^, MSR - would otherwise chain into code running at the new
+	 * privilege level with the old level's maps: the slow path for every page
+	 * only the new level may read, and the fast path for pages it may not. Stop
+	 * chaining instead, so the successor is entered through its prologue. The
+	 * two maps are switched together, so testing one covers both.
+	 */
+	a64_load_imm64(A64_X9, (uintptr_t) &vraddrl);
+	a64_ldr_x_imm(A64_X10, A64_X9, 0);
+	a64_cmp_x(A64_X10, A64_VRP);
+	a64_b_cond_to(A64_CC_NE, 0);			/* privilege changed -> exit */
 
 	/*
 	 * jit_chain_next(), open-coded: every block ends here, and the call cost
