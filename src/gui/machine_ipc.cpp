@@ -30,6 +30,10 @@
 
 #include "socket-compat.h"
 
+extern "C" {
+#include "vidc20.h"
+}
+
 #ifndef _WIN32
 #include <sys/mman.h>
 #include <sys/un.h>
@@ -184,7 +188,7 @@ SharedFramebuffer::~SharedFramebuffer()
 }
 
 void SharedFramebuffer::Publish(const uint32_t *pixels, int width, int height,
-                                int dirty_top, int dirty_bottom)
+                                int double_size, int dirty_top, int dirty_bottom)
 {
 	if (header_ == nullptr || pixels == nullptr || width <= 0 || height <= 0) {
 		return;
@@ -318,6 +322,7 @@ void SharedFramebuffer::Publish(const uint32_t *pixels, int width, int height,
 
 	header_->slot_width[target].store((uint32_t) width, std::memory_order_relaxed);
 	header_->slot_height[target].store((uint32_t) height, std::memory_order_relaxed);
+	header_->slot_double[target].store((uint32_t) double_size, std::memory_order_relaxed);
 	header_->prev_slot.store(front, std::memory_order_relaxed);
 	/* Release: publishes the memcpy above and the two stores just before it
 	   together with the slot index, so a reader that acquires front_slot and
@@ -327,7 +332,8 @@ void SharedFramebuffer::Publish(const uint32_t *pixels, int width, int height,
 	header_->front_slot.store(target, std::memory_order_release);
 }
 
-bool SharedFramebuffer::ReadInto(std::vector<uint32_t> *out, int *width, int *height) const
+bool SharedFramebuffer::ReadInto(std::vector<uint32_t> *out, int *width, int *height,
+                                 int *double_size) const
 {
 	if (header_ == nullptr) {
 		return false;
@@ -352,10 +358,15 @@ bool SharedFramebuffer::ReadInto(std::vector<uint32_t> *out, int *width, int *he
 	std::memcpy(out->data(), slots_[front], count * sizeof(uint32_t));
 	*width = (int) w;
 	*height = (int) h;
+	if (double_size != nullptr) {
+		*double_size = (int) (header_->slot_double[front].load(std::memory_order_relaxed) &
+		                      VIDC_DOUBLE_BOTH);
+	}
 	return true;
 }
 
-bool SharedFramebuffer::AcquireFront(const uint32_t **pixels, int *width, int *height) const
+bool SharedFramebuffer::AcquireFront(const uint32_t **pixels, int *width, int *height,
+                                     int *double_size) const
 {
 	if (header_ == nullptr) {
 		return false;
@@ -385,6 +396,10 @@ bool SharedFramebuffer::AcquireFront(const uint32_t **pixels, int *width, int *h
 	*pixels = slots_[front];
 	*width = (int) w;
 	*height = (int) h;
+	if (double_size != nullptr) {
+		*double_size = (int) (header_->slot_double[front].load(std::memory_order_relaxed) &
+		                      VIDC_DOUBLE_BOTH);
+	}
 	return true;
 }
 

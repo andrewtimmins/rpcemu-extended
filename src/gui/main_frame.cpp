@@ -446,7 +446,7 @@ void MainFrame::MirrorToSharedFramebuffer(const VideoUpdate &update)
 	   call returns, and by the time it does, the frame is already in shared
 	   memory. */
 	shared_fb_->Publish(update.buffer, update.xsize, update.ysize,
-	    update.yl, update.yh);
+	    update.double_size, update.yl, update.yh);
 
 	if (ipc_server_) {
 		IpcEvent event;

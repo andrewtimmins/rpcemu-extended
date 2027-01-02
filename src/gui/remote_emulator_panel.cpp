@@ -36,6 +36,7 @@
 
 extern "C" {
 #include "rpcemu.h"
+#include "vidc20.h"
 }
 
 enum {
@@ -320,10 +321,10 @@ void RemoteEmulatorPanel::SendCapturedMotion(const wxMouseEvent &event)
 	}
 
 	const struct remote_display_rect rect = remote_display_rect_for(
-	    client.GetWidth(), client.GetHeight(), frame_width_, frame_height_);
+	    client.GetWidth(), client.GetHeight(), DoubledWidth(), DoubledHeight());
 	int guest_dx = 0, guest_dy = 0;
 
-	remote_display_delta_to_guest(rect, frame_width_, frame_height_,
+	remote_display_delta_to_guest(rect, DoubledWidth(), DoubledHeight(),
 	    panel_dx, panel_dy, &captured_pointer_.carry_x, &captured_pointer_.carry_y,
 	    &guest_dx, &guest_dy);
 
@@ -718,11 +719,14 @@ void RemoteEmulatorPanel::RefreshFrame()
 {
 	int w = 0, h = 0;
 
-	if (!shared_fb_.ReadInto(&frame_pixels_, &w, &h)) {
+	int double_size = 0;
+
+	if (!shared_fb_.ReadInto(&frame_pixels_, &w, &h, &double_size)) {
 		return;
 	}
 	frame_width_ = w;
 	frame_height_ = h;
+	frame_double_ = double_size;
 	frame_serial_++;
 
 	/*
@@ -852,12 +856,15 @@ void RemoteEmulatorPanel::UploadPendingFrame()
 	/* live_ as well as GlActive(): the CPU path in RefreshFrame() has always
 	   tested it, and this one never did, so after a machine stopped the GPU
 	   path went on reading a dead machine's framebuffer. */
-	if (!live_ || !GlActive() || !shared_fb_.AcquireFront(&pixels, &w, &h)) {
+	int double_size = 0;
+
+	if (!live_ || !GlActive() || !shared_fb_.AcquireFront(&pixels, &w, &h, &double_size)) {
 		return;
 	}
 
 	frame_width_ = w;
 	frame_height_ = h;
+	frame_double_ = double_size;
 	gl_canvas_->SetDisplayRect(DisplayRect());
 	gl_canvas_->UpdateFrame(pixels, w, h,
 	    dirty_all_ ? 0 : dirty_top_,
@@ -1178,11 +1185,21 @@ int RemoteEmulatorPanel::MapClickButton(const wxMouseEvent &event) const
 	}
 }
 
+int RemoteEmulatorPanel::DoubledWidth() const
+{
+	return (frame_double_ & VIDC_DOUBLE_X) ? frame_width_ * 2 : frame_width_;
+}
+
+int RemoteEmulatorPanel::DoubledHeight() const
+{
+	return (frame_double_ & VIDC_DOUBLE_Y) ? frame_height_ * 2 : frame_height_;
+}
+
 wxRect RemoteEmulatorPanel::DisplayRect() const
 {
 	const wxSize client = GetClientSize();
 	const struct remote_display_rect rect = remote_display_rect_for(
-	    client.GetWidth(), client.GetHeight(), frame_width_, frame_height_);
+	    client.GetWidth(), client.GetHeight(), DoubledWidth(), DoubledHeight());
 
 	return wxRect(rect.x, rect.y, rect.w, rect.h);
 }
@@ -1206,10 +1223,10 @@ wxPoint RemoteEmulatorPanel::PanelPointToGuest(int x, int y) const
 {
 	const wxSize client = GetClientSize();
 	const struct remote_display_rect rect = remote_display_rect_for(
-	    client.GetWidth(), client.GetHeight(), frame_width_, frame_height_);
+	    client.GetWidth(), client.GetHeight(), DoubledWidth(), DoubledHeight());
 	int gx = 0, gy = 0;
 
-	remote_display_point_to_guest(rect, frame_width_, frame_height_, x, y, &gx, &gy);
+	remote_display_point_to_guest(rect, DoubledWidth(), DoubledHeight(), x, y, &gx, &gy);
 
 	return wxPoint(gx, gy);
 }

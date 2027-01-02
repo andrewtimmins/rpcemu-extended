@@ -75,7 +75,7 @@ static void test_shared_framebuffer()
 	for (size_t i = 0; i < frame.size(); i++) {
 		frame[i] = 0xFF000000u | (uint32_t) (i & 0xFFFFFFu);
 	}
-	writer.Publish(frame.data(), 64, 48, 0, 48);
+	writer.Publish(frame.data(), 64, 48, 0, 0, 48);
 
 	CHECK(reader.ReadInto(&out, &w, &h));
 	CHECK(w == 64);
@@ -85,12 +85,29 @@ static void test_shared_framebuffer()
 	/* A second, differently-sized frame: the reader must pick up both the
 	   new pixels and the new dimensions together, never a mix of the two. */
 	std::vector<uint32_t> frame2(32u * 16u, 0x11223344u);
-	writer.Publish(frame2.data(), 32, 16, 0, 16);
+	writer.Publish(frame2.data(), 32, 16, 0, 0, 16);
 
 	CHECK(reader.ReadInto(&out, &w, &h));
 	CHECK(w == 32);
 	CHECK(h == 16);
 	CHECK(out == frame2);
+
+	/* Each frame's pixel doubling arrives with that frame, in both readers:
+	   the Manager sizes the picture, and maps the pointer, from it. */
+	int double_size = -1;
+	CHECK(reader.ReadInto(&out, &w, &h, &double_size));
+	CHECK(double_size == 0);
+
+	writer.Publish(frame2.data(), 32, 16, 1 /* VIDC_DOUBLE_X */, 0, 16);
+	CHECK(reader.ReadInto(&out, &w, &h, &double_size));
+	CHECK(double_size == 1);
+
+	const uint32_t *pixels = nullptr;
+	double_size = -1;
+	writer.Publish(frame2.data(), 32, 16, 3 /* VIDC_DOUBLE_BOTH */, 0, 16);
+	CHECK(reader.AcquireFront(&pixels, &w, &h, &double_size));
+	CHECK(double_size == 3);
+	CHECK(w == 32 && h == 16);
 
 	writer.Close();
 }
@@ -145,7 +162,7 @@ static void test_shared_framebuffer_dirty_rows()
 		}
 		tick++;
 
-		writer.Publish(source.data(), w, h, top, bottom);
+		writer.Publish(source.data(), w, h, 0, top, bottom);
 
 		CHECK(reader.ReadInto(&out, &gw, &gh));
 		CHECK(gw == w);
@@ -159,7 +176,7 @@ static void test_shared_framebuffer_dirty_rows()
 	for (size_t i = 0; i < source.size(); i++) {
 		source[i] = 0xDEADBEEFu;
 	}
-	writer.Publish(source.data(), w, h, 0, 0);
+	writer.Publish(source.data(), w, h, 0, 0, 0);
 	CHECK(reader.ReadInto(&out, &gw, &gh));
 	CHECK(out == source);
 
@@ -167,14 +184,14 @@ static void test_shared_framebuffer_dirty_rows()
 	for (size_t i = 0; i < source.size(); i++) {
 		source[i] = 0x5A5A5A5Au;
 	}
-	writer.Publish(source.data(), w, h, 20, 5);
+	writer.Publish(source.data(), w, h, 0, 20, 5);
 	CHECK(reader.ReadInto(&out, &gw, &gh));
 	CHECK(out == source);
 
 	for (size_t i = 0; i < source.size(); i++) {
 		source[i] = 0x0BADF00Du;
 	}
-	writer.Publish(source.data(), w, h, 0, h + 10);
+	writer.Publish(source.data(), w, h, 0, 0, h + 10);
 	CHECK(reader.ReadInto(&out, &gw, &gh));
 	CHECK(out == source);
 
@@ -182,7 +199,7 @@ static void test_shared_framebuffer_dirty_rows()
 	   frame at the new size must be copied whole however small its range. */
 	const int w2 = 24, h2 = 18;
 	std::vector<uint32_t> small((size_t) w2 * (size_t) h2, 0x12345678u);
-	writer.Publish(small.data(), w2, h2, 4, 5);
+	writer.Publish(small.data(), w2, h2, 0, 4, 5);
 	CHECK(reader.ReadInto(&out, &gw, &gh));
 	CHECK(gw == w2);
 	CHECK(gh == h2);
@@ -229,7 +246,7 @@ static void test_shared_framebuffer_oversized_frame()
 	}
 
 	/* A range that runs past what fits, as a guest taller than a slot gives. */
-	writer.Publish(source.data(), w, h, 0, h);
+	writer.Publish(source.data(), w, h, 0, 0, h);
 
 	std::vector<uint32_t> out;
 	int gw = 0, gh = 0;

@@ -351,6 +351,12 @@ private:
 	std::vector<uint32_t> frame_pixels_;
 	int frame_width_ = 640;
 	int frame_height_ = 480;
+	/* VIDC's pixel doubling for the frame (VIDC_DOUBLE_*). The frame is at the
+	   guest's resolution; the picture is shown, and the machine takes pointer
+	   positions, at the doubled size, as its own window does. */
+	int frame_double_ = 0;
+	int DoubledWidth() const;
+	int DoubledHeight() const;
 	wxBitmap display_bitmap_;
 
 	/*
