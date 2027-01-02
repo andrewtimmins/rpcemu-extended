@@ -778,7 +778,21 @@ extern void debugger_clear_watchpoints(void);
 extern int debugger_add_watchpoint(uint32_t address, uint32_t size, int on_read, int on_write, int log_only);
 extern int debugger_remove_watchpoint(uint32_t address, uint32_t size, int on_read, int on_write);
 extern int debugger_instruction_hook(uint32_t pc, uint32_t opcode);
-extern void debugger_memory_access(uint32_t address, uint32_t size, int is_write, uint32_t value);
+extern uint32_t debugger_watchpoint_count;
+extern void debugger_memory_access_checked(uint32_t address, uint32_t size, int is_write, uint32_t value);
+
+/*
+ * Called for every guest memory access made from C, so the test for whether
+ * any watchpoint is set is made here, inline. Out of line it cost a call per
+ * byte of every HostFS transfer, watched or not.
+ */
+static inline void
+debugger_memory_access(uint32_t address, uint32_t size, int is_write, uint32_t value)
+{
+	if (debugger_watchpoint_count != 0) {
+		debugger_memory_access_checked(address, size, is_write, value);
+	}
+}
 extern void debugger_after_instruction(uint32_t pc, uint32_t opcode);
 
 /* Debug tracing: exception trapping, SWI tracing, logging watchpoints */

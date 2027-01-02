@@ -447,7 +447,7 @@ static DebugBreakpointInfo debugger_breakpoints[DEBUGGER_MAX_BREAKPOINTS];
 static uint32_t debugger_breakpoint_count = 0;
 
 static DebugWatchpointInfo debugger_watchpoints[DEBUGGER_MAX_WATCHPOINTS];
-static uint32_t debugger_watchpoint_count = 0;
+uint32_t debugger_watchpoint_count = 0;
 
 static int debugger_pause_requested = 0;
 static DebugPauseReason debugger_pending_reason = DebugPauseReason_None;
@@ -1405,11 +1405,8 @@ debugger_instruction_hook(uint32_t pc, uint32_t opcode)
 }
 
 void
-debugger_memory_access(uint32_t address, uint32_t size, int is_write, uint32_t value)
+debugger_memory_access_checked(uint32_t address, uint32_t size, int is_write, uint32_t value)
 {
-	if (debugger_watchpoint_count == 0) {
-		return;
-	}
 	if (debugger_pause_requested && debugger_pending_reason == DebugPauseReason_Watchpoint) {
 		return;
 	}
