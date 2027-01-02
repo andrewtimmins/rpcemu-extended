@@ -565,8 +565,16 @@ build_linux() {
 		fi
 		cmake_args+=(-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/aarch64-gnu.cmake)
 		export PKG_CONFIG_PATH="/usr/lib/aarch64-linux-gnu/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-		export PKG_CONFIG_LIBDIR="/usr/lib/aarch64-linux-gnu/pkgconfig"
-		export PKG_CONFIG_SYSROOT_DIR="/usr/aarch64-linux-gnu"
+		export PKG_CONFIG_LIBDIR="/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig"
+		# Multiarch libraries are installed in the host's own tree, not under a
+		# sysroot, so pkg-config's paths must not be prefixed with one.
+		unset PKG_CONFIG_SYSROOT_DIR
+		# Debian/Ubuntu multiarch installs the arm64 wx-config under the
+		# library directory rather than on the PATH, where the host's own one
+		# would be found and describe the wrong architecture.
+		for wxc in /usr/lib/aarch64-linux-gnu/wx/config/gtk3-unicode-*; do
+			[ -x "$wxc" ] && cmake_args+=(-DwxWidgets_CONFIG_EXECUTABLE="$wxc")
+		done
 		echo "Note: cross-compiling for arm64 (requires multiarch dev packages)."
 	fi
 

@@ -77,7 +77,7 @@ if [ "$INSTALL_CROSS_ARM64" = true ]; then
 	echo "For cross-compiled wxWidgets builds you may also need arm64 dev libraries:"
 	echo "  sudo dpkg --add-architecture arm64"
 	echo "  sudo apt update"
-	echo "  sudo apt install libwxgtk3.2-dev:arm64 libsdl2-dev:arm64 libasound2-dev:arm64 libvncserver-dev:arm64 libusb-1.0-0-dev:arm64"
+	echo "  sudo apt install libwxgtk3.2-dev:arm64 libgtk-3-dev:arm64 libgl-dev:arm64 libsdl2-dev:arm64 libasound2-dev:arm64 libgs-dev:arm64 libvncserver-dev:arm64 libusb-1.0-0-dev:arm64"
 fi
 
 if [ "$INSTALL_PODULES" = true ]; then
