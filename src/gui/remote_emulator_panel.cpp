@@ -55,6 +55,7 @@ wxBEGIN_EVENT_TABLE(RemoteEmulatorPanel, wxPanel)
 	EVT_LEFT_UP(RemoteEmulatorPanel::OnMouseUp)
 	EVT_MIDDLE_UP(RemoteEmulatorPanel::OnMouseUp)
 	EVT_RIGHT_UP(RemoteEmulatorPanel::OnMouseUp)
+	EVT_MOUSE_CAPTURE_LOST(RemoteEmulatorPanel::OnMouseCaptureLost)
 	/*
 	 * The second press of a double click arrives as its own event, not as
 	 * another LEFT_DOWN: wx sends down, up, dclick, up. Without these three
@@ -1291,6 +1292,19 @@ void RemoteEmulatorPanel::OnMouseDown(wxMouseEvent &event)
 	NoteInput();
 	held_buttons_ |= buttons;
 
+	/*
+	 * Hold the mouse until every button is up. Windows, unlike GTK on X11,
+	 * does not grab the pointer for the length of a press, so a button
+	 * released after the pointer has left the panel - dragging a window's
+	 * corner past the edge of the picture - never reached here, and RISC OS
+	 * went on believing it held. The machine's own window does the same.
+	 * A captured pointer is pinned to the middle of the panel already.
+	 */
+	if (follow_host_mouse_ && !drag_captured_ && !HasCapture()) {
+		CaptureMouse();
+		drag_captured_ = true;
+	}
+
 	/* Only in follow-mouse mode: a captured pointer has no position to send, and
 	   RISC OS already has it from the movements. */
 	if (follow_host_mouse_) {
@@ -1306,6 +1320,15 @@ void RemoteEmulatorPanel::OnMouseDown(wxMouseEvent &event)
 void RemoteEmulatorPanel::OnMouseUp(wxMouseEvent &event)
 {
 	if (!live_) {
+		/* The machine stopped during a drag: nothing to tell it, but the
+		   mouse must not stay held by this panel. */
+		held_buttons_ = 0;
+		if (drag_captured_) {
+			drag_captured_ = false;
+			if (HasCapture()) {
+				ReleaseMouse();
+			}
+		}
 		return;
 	}
 
@@ -1321,6 +1344,31 @@ void RemoteEmulatorPanel::OnMouseUp(wxMouseEvent &event)
 	request.type = IpcRequestType::MouseRelease;
 	request.arg1 = buttons;
 	SendRequest(request);
+
+	if (drag_captured_ && held_buttons_ == 0) {
+		drag_captured_ = false;
+		if (HasCapture()) {
+			ReleaseMouse();
+		}
+	}
+}
+
+/*
+ * The host can take the capture away mid-drag (Alt-Tab, another window
+ * grabbing input). The release that ends the drag will then never arrive, so
+ * every button still held is released now rather than left pressed.
+ */
+void RemoteEmulatorPanel::OnMouseCaptureLost(wxMouseCaptureLostEvent &event)
+{
+	drag_captured_ = false;
+	if (held_buttons_ != 0 && live_) {
+		IpcRequest request;
+		request.type = IpcRequestType::MouseRelease;
+		request.arg1 = held_buttons_;
+		SendRequest(request);
+	}
+	held_buttons_ = 0;
+	(void) event;
 }
 
 /*

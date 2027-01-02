@@ -189,6 +189,7 @@ private:
 	void OnMouseMove(wxMouseEvent &event);
 	void OnMouseDown(wxMouseEvent &event);
 	void OnMouseUp(wxMouseEvent &event);
+	void OnMouseCaptureLost(wxMouseCaptureLostEvent &event);
 	void OnMouseWheel(wxMouseEvent &event);
 
 	/* Wheel rotation not yet turned into a scroll click. A trackpad sends far
@@ -391,6 +392,7 @@ private:
 	   after they stop to repaint at full quality. */
 	std::chrono::steady_clock::time_point last_input_;
 	int held_buttons_ = 0;
+	bool drag_captured_ = false;	/* mouse captured for a held button, see OnMouseDown */
 	wxTimer settle_timer_;
 
 #if wxUSE_GLCANVAS
