@@ -1708,6 +1708,15 @@ void EmulatorHost::MainEmuLoop()
 					network_nat_poll_wires();
 				}
 			}
+
+			/* A batch is a fixed number of cycles, and a host call such as
+			   a HostFS load costs the guest almost none while taking real
+			   time - so a batch full of them could last seconds, with the
+			   timers, input and display all waiting on it. End it once a
+			   timer tick is due. */
+			if (GetElapsedTimerNs() >= iomd_timer_next_) {
+				break;
+			}
 		}
 
 		if (debugger_is_paused()) {

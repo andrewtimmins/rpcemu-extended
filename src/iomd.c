@@ -211,6 +211,34 @@ static int flyback=0;
 
 static uint32_t old_timer_ticks;
 
+/*
+ * Timer 0 periods that ended while the interrupt from an earlier one was still
+ * pending.
+ *
+ * The counters are brought up to date from the host clock only when the
+ * emulator looks, and it cannot look while one host call is running - a
+ * HostFS load of a large file can take tens of milliseconds. Several periods
+ * then end at once, and a single interrupt stands for all of them. An OS that
+ * keeps time by counting timer 0 interrupts, as RISC OS does, loses the rest,
+ * and its clock nearly stops under heavy host file traffic.
+ *
+ * So each period beyond the first is remembered, and its interrupt is raised
+ * as soon as the one before it is cleared. Capped, so that a long stall such
+ * as a debugger pause becomes a short catch-up rather than a flood.
+ */
+#define IOMD_T0_MAX_OWED 50
+static unsigned t0_owed;
+
+/* Raise the next owed timer 0 interrupt, if the last has been cleared */
+static void
+timer0_repay(void)
+{
+	if (t0_owed != 0 && (iomd.irqa.status & IOMD_IRQA_TIMER_0) == 0) {
+		t0_owed--;
+		iomd.irqa.status |= IOMD_IRQA_TIMER_0;
+	}
+}
+
 void
 updateirqs(void)
 {
@@ -245,7 +273,13 @@ updatetimers(uint64_t nsec_timer)
         while (iomd.t0.counter < 0 && iomd.t0.in_latch)
         {
                 iomd.t0.counter += iomd.t0.in_latch;
-                iomd.irqa.status |= IOMD_IRQA_TIMER_0;
+                if (iomd.irqa.status & IOMD_IRQA_TIMER_0) {
+                        if (t0_owed < IOMD_T0_MAX_OWED) {
+                                t0_owed++;
+                        }
+                } else {
+                        iomd.irqa.status |= IOMD_IRQA_TIMER_0;
+                }
                 updateirqs();
         }
 
@@ -340,6 +374,7 @@ iomd_write(uint32_t addr, uint32_t val)
         case IOMD_0x014_IRQRQA: /* IRQA request/clear */
                 iomd.irqa.status &= ~val;
                 iomd.irqa.status |= IOMD_IRQA_FORCE_BIT; /* Bit 7 always active on IRQA */
+                timer0_repay();
                 updateirqs();
                 return;
         case IOMD_0x018_IRQMSKA: /* IRQA mask */
@@ -577,8 +612,10 @@ iomd_write(uint32_t addr, uint32_t val)
 	case 0x314:
 		if (val & (1 << 0x06))
 			iomd.irqa.status &= ~IOMD_IRQA_FLYBACK;
-		if (val & (1 << 0x10))
+		if (val & (1 << 0x10)) {
 			iomd.irqa.status &= ~IOMD_IRQA_TIMER_0;
+			timer0_repay();
+		}
 		if (val & (1 << 0x0a))
 			iomd.irqb.status &= ~IOMD2_IRQB_SUPERIO_SMI;
 		if (val & IDE_BIT)
@@ -944,6 +981,7 @@ iomd_reset(IOMDType type)
 	iomd.vidinit  = 0;
 
         soundcount=100000;
+        t0_owed = 0;
         iomd.t0.counter = 0xffff;
         iomd.t1.counter = 0xffff;
         iomd.t0.in_latch = 0xffff;
@@ -1076,6 +1114,7 @@ void
 iomd_timer_resync(uint64_t nsec_timer)
 {
 	old_timer_ticks = (uint32_t) (nsec_timer / 500);
+	t0_owed = 0;
 }
 
 /**
