@@ -289,6 +289,13 @@ void updatemode_at(uint32_t m, uint32_t pc)
 	 * time.
 	 */
 	jit_word32 = (arm.r15_mask == 0xfffffffc) ? 1 : 0;
+#ifdef CODEGEN_BLOCKS_PER_PRIVILEGE
+	/* A backend that bakes the privilege level's maps into its code keeps
+	   blocks apart by privilege as well; see its header. */
+	if (ARM_MODE_PRIV(arm.mode)) {
+		jit_word32 |= 2;
+	}
+#endif
 
 	/* Update memory access mode based on privilege level of ARM mode. Goes
 	   through mem_set_privilege() so the fast maps follow the privilege level;
