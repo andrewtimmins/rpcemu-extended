@@ -828,7 +828,8 @@ net_json_poll_link(JsonLink *link)
 			guest_subnet_check_duplicate(frame, len, network_hwaddr);
 
 			if (len >= NET_JSON_HEADER_LEN &&
-			    net_switch_frame_is_for_us(frame, len, network_hwaddr)) {
+			    (net_switch_frame_is_for_us(frame, len, network_hwaddr) ||
+			     network_device_frame_is_for_us(frame, len))) {
 				if (network_nat_inject_packet(frame, len)) {
 					delivered++;
 				}

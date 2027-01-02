@@ -59,6 +59,15 @@ broadcast_relay_tx(const uint8_t *pkt, int pkt_len)
 	return 0;
 }
 
+/* No emulated NIC in this test: nothing is its */
+int
+network_device_frame_is_for_us(const uint8_t *frame, int len)
+{
+	(void) frame;
+	(void) len;
+	return 0;
+}
+
 static unsigned char injected[1522];
 static int injected_len;
 static int injected_count;

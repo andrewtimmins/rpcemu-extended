@@ -78,6 +78,7 @@ BUILD_BOTH=false
 BUILD_DIR=build
 EXTRA_BINARY=
 BUILD_DEBUG=false
+BUILD_PROFILE=false
 BUILD_PODULES=true
 PODULES_EXPLICIT=false
 CLEAN_ONLY=false
@@ -104,6 +105,7 @@ for arg in "$@"; do
 		--interpreter|-i) BUILD_INTERPRETER=true ;;
 		--both) BUILD_BOTH=true ;;
 		--debug|-g) BUILD_DEBUG=true ;;
+		--profile) BUILD_PROFILE=true ;;
 		--deb|-d) BUILD_DEB=true ;;
 		--zip|-z) BUILD_ZIP=true ;;
 		--cross-arm64) FORCE_CROSS_ARM64=true; LINUX_ARCH=arm64 ;;
@@ -118,6 +120,7 @@ for arg in "$@"; do
 			echo "  --interpreter, -i   Build interpreter instead of dynarec"
 			echo "  --both              Build and ship both: recompiler and interpreter"
 			echo "  --debug, -g         Debug build"
+			echo "  --profile           Release build plus debug info, for perf and gdb"
 			echo "  --deb, -d           Create .deb package"
 			echo "  --zip, -z           Create .tar.gz in releases/linux/"
 			echo "  --no-podules        Skip the guest ROMs under riscos-progs/"
@@ -211,6 +214,12 @@ cmake_common_args() {
 		echo -DCMAKE_BUILD_TYPE=Debug
 	else
 		echo -DCMAKE_BUILD_TYPE=Release
+	fi
+	# Debug info without touching the optimiser, so a profile and a gdb session
+	# describe the binary that actually ships.
+	if [ "$BUILD_PROFILE" = true ]; then
+		echo "-DCMAKE_C_FLAGS=-g -fno-omit-frame-pointer"
+		echo "-DCMAKE_CXX_FLAGS=-g -fno-omit-frame-pointer"
 	fi
 	# This is the release script, so a build that quietly cannot reach a USB
 	# device is a broken release rather than a lesser one. Set
@@ -487,6 +496,22 @@ build_podules() {
 		echo "✓ Network driver copied to netroms/"
 	fi
 
+	# RPCEmuEtherH is carried in the emulated EtherH card's own ROM, so it goes
+	# in podules/etherh/, where that card (src/podules/etherh.c) loads it by
+	# name, not in poduleroms/.
+	local etherh_dir="riscos-progs/RPCEmuEtherH"
+	if [ -d "$etherh_dir" ]; then
+		echo "Building RPCEmuEtherH start-up module..."
+		(
+			cd "$etherh_dir"
+			make clean
+			make AS=arm-linux-gnueabi-as LD=arm-linux-gnueabi-ld OBJCOPY=arm-linux-gnueabi-objcopy
+			mkdir -p "$SCRIPT_DIR/podules/etherh"
+			cp -f rpcemuetherh,ffa "$SCRIPT_DIR/podules/etherh/"
+		)
+		echo "✓ EtherH start-up module copied to podules/etherh/"
+	fi
+
 	# The graphics card's display driver goes in gfxroms/, NOT poduleroms/: it
 	# is carried in that card's own ROM, and poduleroms/ is scanned into the
 	# general-purpose expansion card, which would present the module twice.
@@ -540,8 +565,16 @@ build_linux() {
 		fi
 		cmake_args+=(-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/aarch64-gnu.cmake)
 		export PKG_CONFIG_PATH="/usr/lib/aarch64-linux-gnu/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-		export PKG_CONFIG_LIBDIR="/usr/lib/aarch64-linux-gnu/pkgconfig"
-		export PKG_CONFIG_SYSROOT_DIR="/usr/aarch64-linux-gnu"
+		export PKG_CONFIG_LIBDIR="/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig"
+		# Multiarch libraries are installed in the host's own tree, not under a
+		# sysroot, so pkg-config's paths must not be prefixed with one.
+		unset PKG_CONFIG_SYSROOT_DIR
+		# Debian/Ubuntu multiarch installs the arm64 wx-config under the
+		# library directory rather than on the PATH, where the host's own one
+		# would be found and describe the wrong architecture.
+		for wxc in /usr/lib/aarch64-linux-gnu/wx/config/gtk3-unicode-*; do
+			[ -x "$wxc" ] && cmake_args+=(-DwxWidgets_CONFIG_EXECUTABLE="$wxc")
+		done
 		echo "Note: cross-compiling for arm64 (requires multiarch dev packages)."
 	fi
 

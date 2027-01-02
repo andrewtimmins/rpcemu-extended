@@ -230,7 +230,7 @@ gen_x86_mov_stack_reg32(int x86reg, int offset)
  * Where execution continues after this block, or NULL if it must go back to the
  * dispatcher.
  *
- * ★ Deliberately C rather than generated code, and identical in every backend.
+ * ★ The reference version of a lookup that must check what it reads.
  *
  * The lookup used to be open-coded in the block's tail: hash the PC, compare
  * codeblockpc[hash], load codeblocknum[hash], index codeblockaddr with it and
@@ -244,6 +244,11 @@ gen_x86_mov_stack_reg32(int x86reg, int offset)
  * pointer the generated code tests against NULL before jumping to it. The fixed
  * base registers are callee-saved in every ABI this builds for, so the successor
  * still inherits the frame and register cache the chain was entered with.
+ *
+ * This backend no longer calls it: endblock() open-codes the same checks in the
+ * same order, because every block ends there and the call cost more than the
+ * lookup. It stays as the statement of what that code must do, and the x86 and
+ * arm64 backends still call their copies.
  *
  * @param r15_cached The block's cached copy of guest R15.
  */
@@ -436,7 +441,8 @@ initcodeblock(uint32_t l)
 	/* vwaddrl/vraddrl are pointers to the current privilege level's maps, so
 	   the block loads their current value rather than a baked-in array address.
 	   Safe to do once per block: MSR/MRS are not recompiled and exceptions leave
-	   the block, so privilege cannot change part way through one. */
+	   the block, so privilege cannot change part way through one, and
+	   endblock() will not chain across a change. */
 	addbyte(0x49); addbyte(0xbe); addptr64(&vwaddrl);    // MOVABS $&vwaddrl,%r14
 	addbyte(0x4d); addbyte(0x8b); addbyte(0x36);         // MOV (%r14),%r14
 	addbyte(0x49); addbyte(0xbd); addptr64(&vraddrl);    // MOVABS $&vraddrl,%r13
@@ -2030,15 +2036,47 @@ endblock(uint32_t opcode)
 	addbyte(0x41); addbyte(0xf7); addbyte(0x47); addbyte(offsetof(ARMState, event)); addlong(0xff); // TESTL $0xff,arm.event
 	gen_x86_jump(CC_NZ, 0);
 
-	/* Ask jit_chain_next() where to go, and only jump if it says anywhere. The
-	   PC hash, the slot check and the range check are all in there; the answer
-	   already has block_enter added, so this bypasses the successor's prologue
-	   exactly as the open-coded version did. */
-	gen_load_reg(15, EDI);				// arg1: cached R15
-	gen_call_c_function((const void *) jit_chain_next);
-	addbyte(0x48); addbyte(0x85); addbyte(0xc0);	// TEST %rax,%rax
-	gen_x86_jump(CC_Z, 0);				// no successor -> exit
-	addbyte(0xff); addbyte(0xe0);			// JMP *%rax
+	/*
+	 * The block's map pointers (%r13, %r14) were loaded by the prologue,
+	 * which a chained block skips. A block that changes mode on its way out -
+	 * MOVS PC, LDM ^, MSR - would otherwise chain into code running at the new
+	 * privilege level with the old level's maps: the slow path for every page
+	 * only the new level may read, and the fast path for pages it may not. Stop
+	 * chaining instead, so the successor is entered through its prologue. The
+	 * two maps are switched together, so testing one covers both.
+	 */
+	addbyte(0x4c); addbyte(0x3b); addbyte(0x2d); addrip(&vraddrl);	// CMP vraddrl(%rip),%r13
+	gen_x86_jump(CC_NE, 0);							// privilege changed -> exit
+
+	/*
+	 * jit_chain_next(), open-coded: every block ends here, and the call cost
+	 * more than the lookup. The same decisions in the same order - the PC's
+	 * hash slot must hold this PC, compiled for the current 26/32-bit mode,
+	 * and the block number it gives must be in range before it is used as an
+	 * index. Only %rax, %rcx and %rdx, which are scratch in both the System V
+	 * and Windows ABIs, so nothing the successor inherits is disturbed.
+	 */
+	gen_load_reg(15, EAX);							// cached R15
+	addbyte(0x83); addbyte(0xe8); addbyte(8);				// SUB $8,%eax
+	addbyte(0x41); addbyte(0x23); addbyte(0x47); addbyte(offsetof(ARMState, r15_mask)); // AND r15_mask(%r15),%eax
+	addbyte(0x89); addbyte(0xc2);						// MOV %eax,%edx
+	addbyte(0xc1); addbyte(0xea); addbyte(2);				// SHR $2,%edx
+	addbyte(0x81); addbyte(0xe2); addlong(0x7fff);				// AND $0x7fff,%edx  (HASH)
+	addbyte(0x48); addbyte(0x8d); addbyte(0x0d); addrip(codeblockpc);	// LEA codeblockpc(%rip),%rcx
+	addbyte(0x3b); addbyte(0x04); addbyte(0x91);				// CMP (%rcx,%rdx,4),%eax
+	gen_x86_jump(CC_NE, 0);							// not this PC -> exit
+	addbyte(0x48); addbyte(0x8d); addbyte(0x0d); addrip(codeblockword);	// LEA codeblockword(%rip),%rcx
+	addbyte(0x0f); addbyte(0xb6); addbyte(0x0c); addbyte(0x11);		// MOVZBL (%rcx,%rdx),%ecx
+	addbyte(0x3b); addbyte(0x0d); addrip(&jit_word32);			// CMP jit_word32(%rip),%ecx
+	gen_x86_jump(CC_NE, 0);							// other mode -> exit
+	addbyte(0x48); addbyte(0x8d); addbyte(0x0d); addrip(codeblocknum);	// LEA codeblocknum(%rip),%rcx
+	addbyte(0x8b); addbyte(0x04); addbyte(0x91);				// MOV (%rcx,%rdx,4),%eax
+	addbyte(0x3d); addlong(BLOCKS);						// CMP $BLOCKS,%eax
+	gen_x86_jump(CC_NC, 0);							// unsigned, so negative too -> exit
+	addbyte(0x48); addbyte(0x8d); addbyte(0x0d); addrip(codeblockaddr);	// LEA codeblockaddr(%rip),%rcx
+	addbyte(0x48); addbyte(0x8b); addbyte(0x04); addbyte(0xc1);		// MOV (%rcx,%rax,8),%rax
+	addbyte(0x48); addbyte(0x05); addlong((uint32_t) block_enter);		// ADD $block_enter,%rax
+	addbyte(0xff); addbyte(0xe0);						// JMP *%rax
 }
 
 void

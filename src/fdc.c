@@ -88,6 +88,43 @@ static struct
 	int in_read;
 } fdc;
 
+/*
+ * The drive's disc-change line, reported by DIR bit 7: set when the media
+ * changes and cleared when the head next steps, as the drive's own latch
+ * behaves. Without it a guest goes on serving a cached directory from the disc
+ * that was swapped out.
+ *
+ * Deliberately outside the savestate: a restored machine has not had its disc
+ * changed, and the line is transient state the guest re-establishes by seeking.
+ */
+static uint8_t fdc_disc_changed;	/* one bit per drive */
+
+/*
+ * ST0 values waiting for a Sense Interrupt Status, oldest first. A reset leaves
+ * one per drive (polling mode reports each as "ready changed"); a seek or
+ * recalibrate leaves one. With none pending the command is invalid and answers
+ * a single 0x80 byte - drivers that loop on Sense Interrupt stop on that.
+ *
+ * Outside the savestate like fdc_disc_changed: it only spans the few commands
+ * between an interrupt and its acknowledgement.
+ */
+static uint8_t fdc_sense_st0[4];
+static int fdc_sense_count;
+
+static void
+fdc_sense_set(uint8_t st0)
+{
+	fdc_sense_st0[0] = st0;
+	fdc_sense_count = 1;
+}
+static int fdc_drivesel;
+
+static void
+fdc_disc_changed_clear(int drive)
+{
+	fdc_disc_changed &= (uint8_t)~(1u << (drive & 1));
+}
+
 /* This enumeration must be kept in sync with the formats[] array */
 typedef enum {
 	DISC_FORMAT_ADFS_DE_800K,
@@ -154,6 +191,7 @@ void
 fdc_reset(void)
 {
 	fdccallback = 0;
+	fdc_sense_count = 0;
 	motoron = 0;
 	fdc.result_rp = 0;
 	fdc.result_wp = 0;
@@ -236,6 +274,10 @@ fdc_image_load(const char *fn, int drive)
 	}
 
 	rpclog("fdc_image_load: %s (%ld) loaded as '%s'\n", fn, len, is_hfe ? "HFE" : format->name);
+
+	/* New media in the drive: raise the change line for it. */
+	fdc_disc_changed |= (uint8_t)(1u << (drive & 1));
+
 	if (is_hfe)
 		hfe_load(drive, fn);
 	else
@@ -266,10 +308,13 @@ fdc_write(uint32_t addr, uint32_t val)
 			fdc.status = 0x80;
 		}
 		motoron = val & 0x30;
-		if (val & 0x10)
+		if (val & 0x10) {
+			fdc_drivesel = 0;
 			disc_set_drivesel(0);
-		else if (val & 0x20)
+		} else if (val & 0x20) {
+			fdc_drivesel = 1;
 			disc_set_drivesel(1);
+		}
 		break;
 
 	case 0x3f4: /* Data Rate Select Register (DSR) */
@@ -296,12 +341,14 @@ fdc_write(uint32_t addr, uint32_t val)
 				case FD_CMD_RECALIBRATE:
 					fdccallback = 500;
 					fdc.status |= 1;
+					fdc_disc_changed_clear(fdc.parameters[0] & 1);
 					disc_seek(fdc.parameters[0] & 1, 0);
 					break;
 
 				case FD_CMD_SEEK:
 					fdccallback = 500;
 					fdc.status |= 1;
+					fdc_disc_changed_clear(fdc.parameters[0] & 1);
 					disc_seek(fdc.parameters[0] & 1, fdc.parameters[1]);
 					break;
 
@@ -400,8 +447,21 @@ fdc_write(uint32_t addr, uint32_t val)
 			break;
 
 		case FD_CMD_SENSE_INTERRUPT_STATUS:
-			fdccallback = 100;
-			fdc.status  = 0x10;
+			/* No execution phase: ST0 and PCN are ready at once, and the
+			   command acknowledges the interrupt rather than raising one. */
+			if (fdc_sense_count != 0) {
+				fdcsend(fdc_sense_st0[0]);
+				fdcsend(fdc.track);
+				fdc_sense_count--;
+				memmove(&fdc_sense_st0[0], &fdc_sense_st0[1],
+				        (size_t) fdc_sense_count);
+			} else {
+				fdcsend(0x80); /* Invalid command */
+			}
+			fdc.status    = 0xD0;
+			fdc.incommand = 0;
+			fdccallback   = 0;
+			fdc_irq_lower();
 			break;
 
 		case FD_CMD_DUMPREG: /* Used by Linux to identify FDC type. */
@@ -498,9 +558,8 @@ fdc_read(uint32_t addr)
 		return data;
 	}
 
-	// case 0x3f7: /* Digital Input Register (DIR) */
-		// TODO Disc changed flag
-		// return 0x80;
+	case 0x3f7: /* Digital Input Register (DIR) */
+		return (fdc_disc_changed & (1u << fdc_drivesel)) ? 0x80 : 0x00;
 
 	default:
 		UNIMPLEMENTED("FDC read", "Unknown register 0x%03x", addr);
@@ -538,6 +597,10 @@ fdc_callback(void)
 		fdc.curparam  = 0;
 		fdc.params    = 0;
 		fdc.rate      = 2;
+		for (int d = 0; d < 4; d++) {
+			fdc_sense_st0[d] = (uint8_t) (0xc0 | d);
+		}
+		fdc_sense_count = 4;
 		fdc_irq_raise();
 		return;
 	}
@@ -574,15 +637,8 @@ fdc_callback(void)
 		fdc.curparam  = 0;
 		// TODO set drive back to track 0
 		fdc.st0       = 0x20; // Seek End
+		fdc_sense_set((uint8_t) (0x20 | (fdc.parameters[0] & 3)));
 		fdc_irq_raise();
-		break;
-
-	case FD_CMD_SENSE_INTERRUPT_STATUS:
-		fdcsend(fdc.st0);
-		fdcsend(fdc.track);
-		fdc.status = 0xD0;
-		fdc_irq_raise();
-		fdc.incommand = 0;
 		break;
 
 //	case FD_CMD_DUMPREG: /*Dump registers - act as invalid command*/
@@ -598,6 +654,7 @@ fdc_callback(void)
 		fdc.params    = 0;
 		fdc.curparam  = 0;
 		fdc.st0       = 0x20;
+		fdc_sense_set((uint8_t) (0x20 | (fdc.parameters[0] & 7)));
 		fdc_irq_raise();
 		break;
 
@@ -884,6 +941,7 @@ fdc_savestate(FILE *f)
 void
 fdc_loadstate(FILE *f)
 {
+	fdc_sense_count = 0;
 	fdc.dor = savestate_read_u8(f);
 	fdc.reset = savestate_read_i32(f);
 	fdc.status = savestate_read_u8(f);

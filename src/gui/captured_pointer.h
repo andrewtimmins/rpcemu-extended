@@ -55,11 +55,16 @@ struct captured_pointer {
 	int have_last;		/* nothing to measure from until the first event */
 	int carry_x, carry_y;	/* sub-guest-pixel remainder; see
 				   remote_display_delta_to_guest() */
+	int warp_wait;		/* events left to see an asked-for warp land */
 	unsigned long moves;	/* what happened, for the log to report */
 	unsigned long recentres;
+	unsigned long rebases;	/* host-made jumps measured from, not sent */
 	unsigned long report_at_ms;	/* when the last report was due */
 	unsigned long reported_moves;	/* the count it carried */
 };
+
+/* How long a warp is given to land before another may be asked for. */
+#define CAPTURED_POINTER_WARP_WAIT 16
 
 /* How often the counters are worth a line in the log, when they are wanted. */
 #define CAPTURED_POINTER_REPORT_MS 5000
@@ -171,6 +176,7 @@ captured_pointer_begin(struct captured_pointer *cp, int x, int y)
 	cp->have_last = 1;
 	cp->carry_x = 0;
 	cp->carry_y = 0;
+	cp->warp_wait = 0;
 }
 
 static inline void
@@ -184,9 +190,15 @@ captured_pointer_end(struct captured_pointer *cp)
  *
  * Answers the movement in panel pixels - which the caller scales to the guest,
  * each panel knowing its own scaling - and whether the pointer should now be put
- * back in the middle. When it should, the caller warps and the position it warps
- * to is what gets remembered, so the warp's own motion event measures as no
- * movement and reports nothing.
+ * back in the middle. When it should, the caller warps.
+ *
+ * ★ A warp is not assumed to have happened. Events queued before it still
+ * carry the old position; Wayland refuses warps outright; XWayland reports one
+ * landing and then the pointer back where it really is. Measured from the
+ * middle, each would be a jump of half the window to the guest. So movement is
+ * always measured from where the pointer was really last seen, and while a warp
+ * is outstanding a jump of a margin or more in one event - which no hand makes
+ * - is the host moving the pointer, not the user: measured from, not reported.
  *
  * @return non-zero if there is any movement to report
  */
@@ -206,18 +218,30 @@ captured_pointer_motion(struct captured_pointer *cp, int x, int y,
 		return 0;
 	}
 
+	margin = captured_pointer_margin(panel_w, panel_h);
+
+	(void) centre_x;
+	(void) centre_y;
+	if (cp->warp_wait > 0) {
+		cp->warp_wait--;
+		if (abs(x - cp->last_x) >= margin || abs(y - cp->last_y) >= margin) {
+			cp->last_x = x;
+			cp->last_y = y;
+			cp->rebases++;
+			return 0;
+		}
+	}
+
 	*dx = x - cp->last_x;
 	*dy = y - cp->last_y;
 	cp->last_x = x;
 	cp->last_y = y;
 
-	margin = captured_pointer_margin(panel_w, panel_h);
-
-	if (x < margin || y < margin ||
-	    x >= panel_w - margin || y >= panel_h - margin) {
+	if (cp->warp_wait == 0 &&
+	    (x < margin || y < margin ||
+	     x >= panel_w - margin || y >= panel_h - margin)) {
 		*recentre = 1;
-		cp->last_x = centre_x;
-		cp->last_y = centre_y;
+		cp->warp_wait = CAPTURED_POINTER_WARP_WAIT;
 		cp->recentres++;
 	}
 

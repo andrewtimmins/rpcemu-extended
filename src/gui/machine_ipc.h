@@ -119,13 +119,17 @@ public:
 	 * 14.7MB sixty times a second at 2560x1440, on the VIDC thread and inside
 	 * video_mutex, for a screen that mostly does not change.
 	 */
-	void Publish(const uint32_t *pixels, int width, int height,
+	/* double_size is VIDC's pixel doubling for the frame (VIDC_DOUBLE_*): the
+	   frame is stored at the guest's resolution, and this is how much wider
+	   and taller it is shown. */
+	void Publish(const uint32_t *pixels, int width, int height, int double_size,
 	             int dirty_top, int dirty_bottom);
 
 	/* Reader side. Copies the most recently published frame into `out` and
 	   reports its dimensions. Returns false if nothing has been published
 	   yet. Safe to call concurrently with Publish() from another process. */
-	bool ReadInto(std::vector<uint32_t> *out, int *width, int *height) const;
+	bool ReadInto(std::vector<uint32_t> *out, int *width, int *height,
+	              int *double_size = nullptr) const;
 
 	/*
 	 * Reader side, without the copy: a pointer to the newest complete frame,
@@ -140,7 +144,8 @@ public:
 	 *
 	 * Returns false if nothing has been published yet.
 	 */
-	bool AcquireFront(const uint32_t **pixels, int *width, int *height) const;
+	bool AcquireFront(const uint32_t **pixels, int *width, int *height,
+	                  int *double_size = nullptr) const;
 
 private:
 	struct Header {
@@ -152,6 +157,7 @@ private:
 		   frame published concurrently. */
 		std::atomic<uint32_t> slot_width[kBufferCount];
 		std::atomic<uint32_t> slot_height[kBufferCount];
+		std::atomic<uint32_t> slot_double[kBufferCount];	/* VIDC_DOUBLE_* */
 	};
 
 	static size_t TotalSize();

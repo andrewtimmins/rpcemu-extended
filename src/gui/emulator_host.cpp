@@ -968,16 +968,18 @@ void EmulatorHost::HandleCommand(const EmuCommand &command)
 	case EmuCommandType::CdromEmpty:
 		if (!config.cdromenabled) {
 			config.cdromenabled = 1;
-			config_save(&config);
 			resetrpc();
 		}
+		config.cdromtype = 0;
+		config.isoname[0] = '\0';
+		config_save(&config);
 		atapi->exit();
 		iso_init();
+		atapi_discchanged();
 		break;
 	case EmuCommandType::CdromLoadIso:
 		if (!config.cdromenabled) {
 			config.cdromenabled = 1;
-			config_save(&config);
 			resetrpc();
 		}
 		if (snprintf(config.isoname, sizeof(config.isoname), "%s",
@@ -985,6 +987,8 @@ void EmulatorHost::HandleCommand(const EmuCommand &command)
 			error("ISO image disk path '%s' too long", command.string_path.c_str());
 			break;
 		}
+		config.cdromtype = 2;
+		config_save(&config);
 		atapi->exit();
 		iso_open(config.isoname);
 		break;
@@ -992,9 +996,10 @@ void EmulatorHost::HandleCommand(const EmuCommand &command)
 #if defined(__linux__)
 		if (!config.cdromenabled) {
 			config.cdromenabled = 1;
-			config_save(&config);
 			resetrpc();
 		}
+		config.cdromtype = 1;
+		config_save(&config);
 		atapi->exit();
 		ioctl_init();
 #else
@@ -1702,6 +1707,15 @@ void EmulatorHost::MainEmuLoop()
 					   network_nat_poll_wires(). */
 					network_nat_poll_wires();
 				}
+			}
+
+			/* A batch is a fixed number of cycles, and a host call such as
+			   a HostFS load costs the guest almost none while taking real
+			   time - so a batch full of them could last seconds, with the
+			   timers, input and display all waiting on it. End it once a
+			   timer tick is due. */
+			if (GetElapsedTimerNs() >= iomd_timer_next_) {
+				break;
 			}
 		}
 

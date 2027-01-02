@@ -189,6 +189,7 @@ private:
 	void OnMouseMove(wxMouseEvent &event);
 	void OnMouseDown(wxMouseEvent &event);
 	void OnMouseUp(wxMouseEvent &event);
+	void OnMouseCaptureLost(wxMouseCaptureLostEvent &event);
 	void OnMouseWheel(wxMouseEvent &event);
 
 	/* Wheel rotation not yet turned into a scroll click. A trackpad sends far
@@ -351,6 +352,12 @@ private:
 	std::vector<uint32_t> frame_pixels_;
 	int frame_width_ = 640;
 	int frame_height_ = 480;
+	/* VIDC's pixel doubling for the frame (VIDC_DOUBLE_*). The frame is at the
+	   guest's resolution; the picture is shown, and the machine takes pointer
+	   positions, at the doubled size, as its own window does. */
+	int frame_double_ = 0;
+	int DoubledWidth() const;
+	int DoubledHeight() const;
 	wxBitmap display_bitmap_;
 
 	/*
@@ -385,6 +392,7 @@ private:
 	   after they stop to repaint at full quality. */
 	std::chrono::steady_clock::time_point last_input_;
 	int held_buttons_ = 0;
+	bool drag_captured_ = false;	/* mouse captured for a held button, see OnMouseDown */
 	wxTimer settle_timer_;
 
 #if wxUSE_GLCANVAS

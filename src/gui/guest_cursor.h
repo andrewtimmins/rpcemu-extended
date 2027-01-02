@@ -34,11 +34,16 @@
 #ifndef GUEST_CURSOR_H
 #define GUEST_CURSOR_H
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 
 #include <wx/cursor.h>
 #include <wx/image.h>
+#ifdef __WXMSW__
+#include <wx/app.h>
+#include <wx/settings.h>
+#endif
 
 #include "host_types.h"
 
@@ -95,6 +100,73 @@ struct GuestCursor {
  * Answers an invalid cursor rather than a wrong one, and the caller is expected
  * to fall back to something visible: see the note on platforms below.
  */
+/*
+ * The image made exactly cw x ch, the size a Windows cursor has to be.
+ *
+ * Given any other size, wxWidgets on Windows pads the image only when it is
+ * smaller in both directions, and otherwise stretches it to cw x ch whatever
+ * its shape. VIDC's pointer is always 32 pixels wide, so against the usual
+ * 32x32 a shorter pointer was stretched to twice its height or more, and a
+ * scaled-up one squashed. Here it is shrunk evenly if it does not fit, and
+ * then padded with transparency on the right and below, which leaves the
+ * hotspot where it was.
+ */
+inline wxImage guest_cursor_fit(const wxImage &image, int cw, int ch, int *hx, int *hy)
+{
+	wxImage fitted = image;
+	int w = image.GetWidth(), h = image.GetHeight();
+
+	if (cw <= 0 || ch <= 0 || w <= 0 || h <= 0) {
+		return fitted;
+	}
+	if (w > cw || h > ch) {
+		/* The larger of the two overshoots decides, so the shape is kept */
+		const bool by_width = (long) w * ch >= (long) h * cw;
+		const int sw = by_width ? cw : std::max(1, (w * ch) / h);
+		const int sh = by_width ? std::max(1, (h * cw) / w) : ch;
+
+		*hx = (*hx * sw) / w;
+		*hy = (*hy * sh) / h;
+		fitted = image.Scale(sw, sh, wxIMAGE_QUALITY_NEAREST);
+		w = sw;
+		h = sh;
+	}
+	if (w == cw && h == ch) {
+		return fitted;
+	}
+
+	wxImage padded(cw, ch);
+
+	padded.InitAlpha();
+	std::memset(padded.GetAlpha(), 0, (size_t) cw * (size_t) ch);
+	for (int y = 0; y < h; y++) {
+		for (int x = 0; x < w; x++) {
+			padded.SetRGB(x, y, fitted.GetRed(x, y), fitted.GetGreen(x, y),
+			    fitted.GetBlue(x, y));
+			padded.SetAlpha(x, y, fitted.HasAlpha() ? fitted.GetAlpha(x, y) : 255);
+		}
+	}
+	return padded;
+}
+
+/* The image as the host will take it as a cursor, with its hotspot */
+inline wxCursor guest_cursor_make(const wxImage &image, int hx, int hy)
+{
+#ifdef __WXMSW__
+	const wxWindow *win = wxApp::GetMainTopWindow();
+	const wxImage sized = guest_cursor_fit(image,
+	    wxSystemSettings::GetMetric(wxSYS_CURSOR_X, win),
+	    wxSystemSettings::GetMetric(wxSYS_CURSOR_Y, win), &hx, &hy);
+#else
+	const wxImage &sized = image;
+#endif
+	wxImage out = sized;
+
+	out.SetOption(wxIMAGE_OPTION_CUR_HOTSPOT_X, hx);
+	out.SetOption(wxIMAGE_OPTION_CUR_HOTSPOT_Y, hy);
+	return wxCursor(out);
+}
+
 inline wxCursor guest_cursor_build(const GuestCursor &shape, int num, int den)
 {
 	if (!shape.valid || num <= 0 || den <= 0) {
@@ -155,10 +227,7 @@ inline wxCursor guest_cursor_build(const GuestCursor &shape, int num, int den)
 		}
 	}
 
-	image.SetOption(wxIMAGE_OPTION_CUR_HOTSPOT_X, hx);
-	image.SetOption(wxIMAGE_OPTION_CUR_HOTSPOT_Y, hy);
-
-	wxCursor cursor(image);
+	wxCursor cursor = guest_cursor_make(image, hx, hy);
 
 	/*
 	 * ★ Platforms disagree about what a cursor may look like.
@@ -190,9 +259,7 @@ inline wxCursor guest_cursor_build(const GuestCursor &shape, int num, int den)
 				native.SetAlpha(x, y, colour == 0 ? 0 : 255);
 			}
 		}
-		native.SetOption(wxIMAGE_OPTION_CUR_HOTSPOT_X, shape.hotspot_x);
-		native.SetOption(wxIMAGE_OPTION_CUR_HOTSPOT_Y, shape.hotspot_y);
-		cursor = wxCursor(native);
+		cursor = guest_cursor_make(native, shape.hotspot_x, shape.hotspot_y);
 	}
 
 	return cursor;

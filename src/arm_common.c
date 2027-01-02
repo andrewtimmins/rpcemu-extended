@@ -829,6 +829,7 @@ arm_loadstate(FILE *f)
 	/* Invalidate the instruction-fetch fast path; it holds a host
 	   pointer into the previous session's memory */
 	pccache = 0xffffffff;
+	pccache_hold = 0;
 	blockend = 0;
 }
 

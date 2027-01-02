@@ -93,7 +93,21 @@ static struct {
 	int             pkt_queue_count; /* Number of packets in queue */
 } nat;
 
+/*
+ * A network chip emulated in the machine - an expansion card with a real NIC on
+ * it - as against the paravirtual card the RISC OS driver talks to through
+ * Net_SWI. It has a MAC of its own, takes frames as they arrive rather than
+ * through the guest's receive call, and sends whole frames.
+ */
+static struct {
+	int			attached;
+	uint8_t			mac[6];
+	network_device_rx_fn	rx;
+	void			*opaque;
+} device;
+
 /* Forward declarations */
+static void nat_send_frame(const uint8_t *frame, size_t len);
 static void deliver_queued_packet(void);
 static int rx_space(void);
 static int rx_deliver(const uint8_t *pkt, size_t pkt_len);
@@ -134,6 +148,15 @@ rx_deliver(const uint8_t *pkt, size_t pkt_len)
 	/* Recorded on arrival rather than on delivery to the guest, so a capture
 	   keeps the order and the timing the frames actually turned up in. */
 	netcap_frame(NETCAP_RX, pkt, pkt_len);
+
+	/* A frame for the emulated NIC: a unicast one is its alone, a group one
+	   is heard by every interface */
+	if (network_device_frame_is_for_us(pkt, (int) pkt_len)) {
+		device.rx(device.opaque, pkt, pkt_len);
+		if ((pkt[0] & 1) == 0) {
+			return 1;
+		}
+	}
 
 	if (nat.irq_status == 0 || network_poduleinfo == NULL) {
 		// The guest driver has not registered, so there is nowhere to put it
@@ -190,7 +213,10 @@ slirp_can_output(void *opaque)
 {
 	NOT_USED(opaque);
 
-	return rx_space() > 0;
+	/* The emulated NIC takes every frame offered and drops what its own ring
+	   cannot hold, so a full queue for the RISC OS driver - one nobody is
+	   draining, say - does not stop frames reaching it. */
+	return rx_space() > 0 || device.attached;
 }
 
 /**
@@ -510,7 +536,21 @@ network_nat_tx(uint32_t errbuf, uint32_t mbufs, uint32_t dest, uint32_t src, uin
 		mbufs = txb.m_next;
 	}
 
-	netcap_frame(NETCAP_TX, nat.tx_buffer, packet_length);
+	nat_send_frame(nat.tx_buffer, packet_length);
+
+	return 0;
+}
+
+/**
+ * Put a complete frame on every wire this machine is on.
+ *
+ * @param frame Ethernet frame
+ * @param len   Length in bytes
+ */
+static void
+nat_send_frame(const uint8_t *frame, size_t len)
+{
+	netcap_frame(NETCAP_TX, frame, len);
 
 	// Offer the packet to the Access+/ShareFS broadcast relay. If it returns
 	// non-zero it has taken full ownership of the packet (an external unicast
@@ -535,17 +575,52 @@ network_nat_tx(uint32_t errbuf, uint32_t mbufs, uint32_t dest, uint32_t src, uin
 	   that are not its peers. */
 	if (net_json_wants_connection()) {
 		if (net_json_is_connected()) {
-			net_json_tx(nat.tx_buffer, packet_length);
+			net_json_tx(frame, (int) len);
 		}
 	} else {
-		net_switch_tx(nat.tx_buffer, packet_length);
+		net_switch_tx(frame, (int) len);
 	}
 
-	if (!broadcast_relay_tx(nat.tx_buffer, packet_length)) {
-		slirp_input(nat.slirp, nat.tx_buffer, packet_length);
+	if (!broadcast_relay_tx(frame, (int) len)) {
+		slirp_input(nat.slirp, frame, (int) len);
 	}
+}
 
-	return 0;
+void
+network_device_attach(const uint8_t mac[6], network_device_rx_fn rx, void *opaque)
+{
+	memcpy(device.mac, mac, 6);
+	device.rx = rx;
+	device.opaque = opaque;
+	device.attached = (rx != NULL);
+}
+
+void
+network_device_detach(void)
+{
+	device.attached = 0;
+	device.rx = NULL;
+	device.opaque = NULL;
+}
+
+int
+network_device_frame_is_for_us(const uint8_t *frame, int len)
+{
+	if (!device.attached || frame == NULL || len < 14) {
+		return 0;
+	}
+	/* A group address (broadcast or multicast) or the device's own */
+	return (frame[0] & 1) != 0 || memcmp(frame, device.mac, 6) == 0;
+}
+
+void
+network_device_tx(const uint8_t *frame, size_t len)
+{
+	/* Networking off, or not yet opened: there is no wire to put it on */
+	if (nat.slirp == NULL || len < HEADERLEN || len > PKT_MAX_SIZE) {
+		return;
+	}
+	nat_send_frame(frame, len);
 }
 
 /**
@@ -651,6 +726,16 @@ void
 network_nat_setirqstatus(uint32_t address)
 {
 	nat.irq_status = address;
+
+	/* A driver deregistering has stopped listening: drop what was waiting for
+	   it, and the interrupt that announced it, so the card goes quiet. */
+	if (address == 0) {
+		nat.buffer_len = 0;
+		nat.pkt_queue_head = 0;
+		nat.pkt_queue_tail = 0;
+		nat.pkt_queue_count = 0;
+		network_irq_lower();
+	}
 }
 
 /**

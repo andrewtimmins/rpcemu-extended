@@ -49,6 +49,20 @@ extern int codeblocknum[0x8000];
 extern uint8_t codeblockword[0x8000];
 extern int jit_word32;
 
+/*
+ * This backend writes the address of the current privilege level's fast maps
+ * into each load and store it generates, rather than reading vraddrl/vwaddrl
+ * when the access happens: with no register to spare for them, reading the
+ * pointer at each access cost 7% on load-heavy code. A block is therefore only
+ * right for the privilege level it was compiled at, so that is made part of
+ * the key codeblockword[] records (see updatemode_at()), and a block compiled
+ * for one level is never entered - directly or by chaining - at the other.
+ * Without it, code run in both modes used whichever maps it was compiled with:
+ * the slow path for pages only the other level may use, or the fast path for
+ * pages the current level may not use at all.
+ */
+#define CODEGEN_BLOCKS_PER_PRIVILEGE 1
+
 extern uint8_t flaglookup[16][16];
 
 #define BLOCKSTART 16

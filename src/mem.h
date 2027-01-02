@@ -64,14 +64,12 @@ extern uintptr_t *vraddrl;
  * evictions rather than double.
  *
  * Nothing about correctness depends on the size. An entry lives until the ring
- * wraps onto it, the guest flushes its TLB (cp15_vaddr_reset() clears both maps
+ * wraps onto it, the guest flushes its TLB (mem_vaddr_reset() clears both maps
  * outright), or the screen's write entries are invalidated for the next frame -
  * so a longer-lived entry cannot go stale behind a remapping. The costs that do
- * scale with it are the two linear scans over the ring, in cp15_vaddr_reset()
- * and cp15_tlb_invalidate_physical(). Measured, the guest flushes its TLB 0
- * times a second while idling and while running a benchmark, and the physical
- * invalidation is once a frame, so at this size those come to about 2 million
- * trivial comparisons a second.
+ * scale with it are the scan in cp15_tlb_invalidate_physical(), once a frame,
+ * and the reset on a TLB flush, which visits only the entries installed since
+ * the previous flush (see mem_vaddr_reset()).
  */
 #define VADDR_RING_SIZE 16384
 
@@ -99,6 +97,7 @@ extern void mem_set_privilege(int privileged);
 /** The fast maps for a given privilege level, for filling and invalidating. */
 extern uintptr_t *mem_read_map(int privileged);
 extern uintptr_t *mem_write_map(int privileged);
+extern void mem_vaddr_reset(void);
 
 /* Bits in tlbperm[], indexed by (privileged << 1) | is_write. */
 #define TLB_PERM_USER_R		(1u << 0)

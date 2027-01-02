@@ -326,6 +326,7 @@ Config config = {
 	"",			/* name */
 	"",			/* hd4_path (empty = use machine directory) */
 	"",			/* hostfs_path (empty = <machine dir>/hostfs) */
+	"",			/* hostfs_name (empty = "HostFS") */
 	"",			/* rom_dir (empty = use 'roms' folder directly) */
 	0,			/* mem_size */
 	0,			/* vram_size */
@@ -333,7 +334,7 @@ Config config = {
 	0,			/* refresh */
 	1,			/* soundenabled */
 	1,			/* cdromenabled */
-	0,			/* cdromtype (0=disabled, 1=ISO, 2=ioctl) */
+	0,			/* cdromtype (0=empty, 1=ioctl, 2=ISO) */
 	"",			/* isoname */
 	1,			/* mousehackon */
 	0,			/* mousetwobutton */
@@ -446,7 +447,7 @@ static DebugBreakpointInfo debugger_breakpoints[DEBUGGER_MAX_BREAKPOINTS];
 static uint32_t debugger_breakpoint_count = 0;
 
 static DebugWatchpointInfo debugger_watchpoints[DEBUGGER_MAX_WATCHPOINTS];
-static uint32_t debugger_watchpoint_count = 0;
+uint32_t debugger_watchpoint_count = 0;
 
 static int debugger_pause_requested = 0;
 static DebugPauseReason debugger_pending_reason = DebugPauseReason_None;
@@ -1404,11 +1405,8 @@ debugger_instruction_hook(uint32_t pc, uint32_t opcode)
 }
 
 void
-debugger_memory_access(uint32_t address, uint32_t size, int is_write, uint32_t value)
+debugger_memory_access_checked(uint32_t address, uint32_t size, int is_write, uint32_t value)
 {
-	if (debugger_watchpoint_count == 0) {
-		return;
-	}
 	if (debugger_pause_requested && debugger_pending_reason == DebugPauseReason_Watchpoint) {
 		return;
 	}

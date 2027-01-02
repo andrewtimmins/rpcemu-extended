@@ -36,6 +36,7 @@
 
 extern "C" {
 #include "rpcemu.h"
+#include "vidc20.h"
 }
 
 enum {
@@ -54,6 +55,7 @@ wxBEGIN_EVENT_TABLE(RemoteEmulatorPanel, wxPanel)
 	EVT_LEFT_UP(RemoteEmulatorPanel::OnMouseUp)
 	EVT_MIDDLE_UP(RemoteEmulatorPanel::OnMouseUp)
 	EVT_RIGHT_UP(RemoteEmulatorPanel::OnMouseUp)
+	EVT_MOUSE_CAPTURE_LOST(RemoteEmulatorPanel::OnMouseCaptureLost)
 	/*
 	 * The second press of a double click arrives as its own event, not as
 	 * another LEFT_DOWN: wx sends down, up, dclick, up. Without these three
@@ -320,10 +322,10 @@ void RemoteEmulatorPanel::SendCapturedMotion(const wxMouseEvent &event)
 	}
 
 	const struct remote_display_rect rect = remote_display_rect_for(
-	    client.GetWidth(), client.GetHeight(), frame_width_, frame_height_);
+	    client.GetWidth(), client.GetHeight(), DoubledWidth(), DoubledHeight());
 	int guest_dx = 0, guest_dy = 0;
 
-	remote_display_delta_to_guest(rect, frame_width_, frame_height_,
+	remote_display_delta_to_guest(rect, DoubledWidth(), DoubledHeight(),
 	    panel_dx, panel_dy, &captured_pointer_.carry_x, &captured_pointer_.carry_y,
 	    &guest_dx, &guest_dy);
 
@@ -718,11 +720,14 @@ void RemoteEmulatorPanel::RefreshFrame()
 {
 	int w = 0, h = 0;
 
-	if (!shared_fb_.ReadInto(&frame_pixels_, &w, &h)) {
+	int double_size = 0;
+
+	if (!shared_fb_.ReadInto(&frame_pixels_, &w, &h, &double_size)) {
 		return;
 	}
 	frame_width_ = w;
 	frame_height_ = h;
+	frame_double_ = double_size;
 	frame_serial_++;
 
 	/*
@@ -852,12 +857,15 @@ void RemoteEmulatorPanel::UploadPendingFrame()
 	/* live_ as well as GlActive(): the CPU path in RefreshFrame() has always
 	   tested it, and this one never did, so after a machine stopped the GPU
 	   path went on reading a dead machine's framebuffer. */
-	if (!live_ || !GlActive() || !shared_fb_.AcquireFront(&pixels, &w, &h)) {
+	int double_size = 0;
+
+	if (!live_ || !GlActive() || !shared_fb_.AcquireFront(&pixels, &w, &h, &double_size)) {
 		return;
 	}
 
 	frame_width_ = w;
 	frame_height_ = h;
+	frame_double_ = double_size;
 	gl_canvas_->SetDisplayRect(DisplayRect());
 	gl_canvas_->UpdateFrame(pixels, w, h,
 	    dirty_all_ ? 0 : dirty_top_,
@@ -1178,11 +1186,21 @@ int RemoteEmulatorPanel::MapClickButton(const wxMouseEvent &event) const
 	}
 }
 
+int RemoteEmulatorPanel::DoubledWidth() const
+{
+	return (frame_double_ & VIDC_DOUBLE_X) ? frame_width_ * 2 : frame_width_;
+}
+
+int RemoteEmulatorPanel::DoubledHeight() const
+{
+	return (frame_double_ & VIDC_DOUBLE_Y) ? frame_height_ * 2 : frame_height_;
+}
+
 wxRect RemoteEmulatorPanel::DisplayRect() const
 {
 	const wxSize client = GetClientSize();
 	const struct remote_display_rect rect = remote_display_rect_for(
-	    client.GetWidth(), client.GetHeight(), frame_width_, frame_height_);
+	    client.GetWidth(), client.GetHeight(), DoubledWidth(), DoubledHeight());
 
 	return wxRect(rect.x, rect.y, rect.w, rect.h);
 }
@@ -1206,10 +1224,10 @@ wxPoint RemoteEmulatorPanel::PanelPointToGuest(int x, int y) const
 {
 	const wxSize client = GetClientSize();
 	const struct remote_display_rect rect = remote_display_rect_for(
-	    client.GetWidth(), client.GetHeight(), frame_width_, frame_height_);
+	    client.GetWidth(), client.GetHeight(), DoubledWidth(), DoubledHeight());
 	int gx = 0, gy = 0;
 
-	remote_display_point_to_guest(rect, frame_width_, frame_height_, x, y, &gx, &gy);
+	remote_display_point_to_guest(rect, DoubledWidth(), DoubledHeight(), x, y, &gx, &gy);
 
 	return wxPoint(gx, gy);
 }
@@ -1274,6 +1292,19 @@ void RemoteEmulatorPanel::OnMouseDown(wxMouseEvent &event)
 	NoteInput();
 	held_buttons_ |= buttons;
 
+	/*
+	 * Hold the mouse until every button is up. Windows, unlike GTK on X11,
+	 * does not grab the pointer for the length of a press, so a button
+	 * released after the pointer has left the panel - dragging a window's
+	 * corner past the edge of the picture - never reached here, and RISC OS
+	 * went on believing it held. The machine's own window does the same.
+	 * A captured pointer is pinned to the middle of the panel already.
+	 */
+	if (follow_host_mouse_ && !drag_captured_ && !HasCapture()) {
+		CaptureMouse();
+		drag_captured_ = true;
+	}
+
 	/* Only in follow-mouse mode: a captured pointer has no position to send, and
 	   RISC OS already has it from the movements. */
 	if (follow_host_mouse_) {
@@ -1289,6 +1320,15 @@ void RemoteEmulatorPanel::OnMouseDown(wxMouseEvent &event)
 void RemoteEmulatorPanel::OnMouseUp(wxMouseEvent &event)
 {
 	if (!live_) {
+		/* The machine stopped during a drag: nothing to tell it, but the
+		   mouse must not stay held by this panel. */
+		held_buttons_ = 0;
+		if (drag_captured_) {
+			drag_captured_ = false;
+			if (HasCapture()) {
+				ReleaseMouse();
+			}
+		}
 		return;
 	}
 
@@ -1304,6 +1344,31 @@ void RemoteEmulatorPanel::OnMouseUp(wxMouseEvent &event)
 	request.type = IpcRequestType::MouseRelease;
 	request.arg1 = buttons;
 	SendRequest(request);
+
+	if (drag_captured_ && held_buttons_ == 0) {
+		drag_captured_ = false;
+		if (HasCapture()) {
+			ReleaseMouse();
+		}
+	}
+}
+
+/*
+ * The host can take the capture away mid-drag (Alt-Tab, another window
+ * grabbing input). The release that ends the drag will then never arrive, so
+ * every button still held is released now rather than left pressed.
+ */
+void RemoteEmulatorPanel::OnMouseCaptureLost(wxMouseCaptureLostEvent &event)
+{
+	drag_captured_ = false;
+	if (held_buttons_ != 0 && live_) {
+		IpcRequest request;
+		request.type = IpcRequestType::MouseRelease;
+		request.arg1 = held_buttons_;
+		SendRequest(request);
+	}
+	held_buttons_ = 0;
+	(void) event;
 }
 
 /*

@@ -174,8 +174,15 @@ struct Slirp {
     struct in_addr vdhcp_startaddr;
     struct in_addr vnameserver_addr;
 
-    /* ARP cache for the guest IP addresses (XXX: allow many entries) */
+    /* ARP cache for the guest IP addresses: the last guest heard from, and a
+       table for a guest with more than one interface (RPCEmu's virtual NIC) */
     uint8_t client_ethaddr[6];
+#define SLIRP_GUEST_ARP 8
+    struct {
+        uint32_t ip;
+        uint8_t mac[6];
+    } guest_arp[SLIRP_GUEST_ARP];
+    unsigned guest_arp_next;
 
     struct in_addr client_ipaddr;
     char client_hostname[33];

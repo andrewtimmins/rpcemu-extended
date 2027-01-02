@@ -57,6 +57,7 @@ static int unpredictable_count = 1000; ///< Limit logging of unpredictable instr
 #define refillpipeline()
 
 uint32_t pccache;
+int pccache_hold;
 static const uint32_t *pccache2;
 
 /**
@@ -305,6 +306,7 @@ arm_reset(CPUModel cpu_model)
         arm.reg[16] = SUPERVISOR | 0xd0;
         arm.mode = SUPERVISOR;
         pccache=0xFFFFFFFF;
+        pccache_hold = 0;
 	if (cpu_model == CPUModel_SA110 || cpu_model == CPUModel_ARM810) {
 		arm.r15_diff = 0;
 		arm.abort_base_restored = 1;
@@ -623,6 +625,10 @@ arm_exec(void)
 		if (debugger_hook_active && debugger_instruction_hook(PC, opcode)) {
 			return linecyc;
 		}
+
+		/* This fetch is one the pipeline already held after a cache
+		   flush; the last of them releases the page once it has run. */
+		const int hold_ends = pccache_hold != 0 && --pccache_hold == 0;
 
 		if (flaglookup[opcode >> 28][(*pcpsr) >> 28]) {
 			if (arm.arch_v4) {
@@ -1946,6 +1952,9 @@ skip:
 		}
 
 		arm.reg[15] += 4;
+		if (hold_ends) {
+			pccache = 0xffffffff;
+		}
 	}
 	inscount += 200;
 

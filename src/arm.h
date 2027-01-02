@@ -75,6 +75,11 @@ extern uint32_t *usrregs[16];
 extern int cpsr;
 extern uint32_t pccache;
 
+/* Instructions still to be fetched through the current pccache page after a
+   cache flush, as a real ARM's pipeline already holds them; when it reaches
+   zero the page is dropped. Set by cp15_write(), counted down by arm_exec(). */
+extern int pccache_hold;
+
 #define PC	((arm.reg[15] - 8) & arm.r15_mask)
 
 extern int arm_is_dynarec(void); 

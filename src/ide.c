@@ -48,6 +48,7 @@ void callbackide(void);
 /* Bits of 'atastat' */
 #define ERR_STAT		0x01
 #define DRQ_STAT		0x08 /* Data request */
+#define SEEK_STAT		0x10 /* Device seek complete (DSC) */
 #define READY_STAT		0x40
 #define BUSY_STAT		0x80
 #define DRQ_READY_STAT		(DRQ_STAT | READY_STAT)
@@ -85,6 +86,9 @@ void callbackide(void);
 #define GPCMD_PAUSE_RESUME		0x4b
 #define GPCMD_PLAY_AUDIO_12		0xa5
 #define GPCMD_READ_CD			0xbe
+#define GPCMD_READ_10			0x28
+#define GPCMD_READ_CDVD_CAPACITY	0x25
+#define GPCMD_PREVENT_ALLOW_MEDIUM_REMOVAL 0x1e
 #define GPCMD_READ_HEADER		0x44
 #define GPCMD_READ_SUBCHANNEL		0x42
 #define GPCMD_READ_TOC_PMA_ATIP		0x43
@@ -100,6 +104,7 @@ void callbackide(void);
 #define GPMODE_CDROM_PAGE		0x0d
 #define GPMODE_CAPABILITIES_PAGE	0x2a
 #define GPMODE_ALL_PAGES		0x3f
+#define GPMODE_AUDIO_CTL_PAGE		0x0e
 
 /* ATAPI Sense Keys */
 #define SENSE_NONE		0
@@ -109,6 +114,8 @@ void callbackide(void);
 
 /* ATAPI Additional Sense Codes */
 #define ASC_ILLEGAL_OPCODE		0x20
+#define ASC_INVALID_FIELD_IN_CDB	0x24
+#define ASC_MEDIUM_MAY_HAVE_CHANGED	0x28
 #define ASC_MEDIUM_NOT_PRESENT		0x3a
 
 /* Tell RISC OS that we have a 4x CD-ROM drive (600kb/sec data, 706kb/sec raw).
@@ -122,14 +129,15 @@ void callbackide(void);
 /**
  * Is there anything at all on the currently selected drive?
  *
- * The register file below is shared between the two drives rather than being
- * duplicated per device as it is on real hardware, so a read taken while an
- * empty drive is selected returns whatever the other one last left there.
- * Guest software identifies a device by reading exactly those registers, so
- * without this an absent drive borrows its neighbour's identity.
+ * Each drive has its own register file, so an empty drive returns its own
+ * (zeroed or signature) values rather than borrowing its neighbour's.
+ * When the CD-ROM is enabled the IDE bus is always active — on real
+ * hardware the controller (IOMD) is always present — so both drives
+ * respond, even when drive 0 has no hard disc image.
  */
 #define IDE_DRIVE_PRESENT(ide) \
-	(ide_drive_is_hdd((ide).drive) || IDE_DRIVE_IS_CDROM(ide))
+	(ide_drive_is_hdd((ide).drive) || IDE_DRIVE_IS_CDROM(ide) || \
+	 config.cdromenabled)
 
 /** The register file of the drive currently selected by the guest. */
 #define IDE_R	(ide.regs[ide.drive])
@@ -140,6 +148,7 @@ int idecallback = 0;
 static void callreadcd(void);
 static inline int ide_drive_is_hdd(int drive);
 static void atapicommand(void);
+static int atapi_allocation_length(void);
 static void ide_next_sector(void);
 
 /*
@@ -168,6 +177,7 @@ static struct
         int spt[2], hpc[2];
         int packetstatus;
         int cdpos,cdlen;
+        unsigned char sense_key;
         unsigned char asc;
         int discchanged;
         int reset;
@@ -232,10 +242,23 @@ ide_apply_post_reset_signature(int d)
 		r->secount = 1;
 		r->sector = 1;
 		r->cylinder = 0xeb14;
+	} else if (config.cdromenabled && d == 0) {
+		/* No hard disc image, but the CD-ROM on drive 1 means the
+		   IDE bus is active.  Present an ATAPI signature so ADFS
+		   recognises a live device and initialises the IDE layer,
+		   but does not register a phantom hard disc on :4.
+		   IDENTIFY PACKET DEVICE will abort (drive 0 is not really
+		   ATAPI), so CDFSSoftATAPI moves on to drive 1 where the
+		   real CD-ROM is. */
+		r->atastat = READY_STAT;
+		r->error = 0x01;
+		r->secount = 1;
+		r->sector = 1;
+		r->cylinder = 0xeb14;
 	}
 
-	/* An empty drive keeps its zeroed registers, so the bus reads as having
-	   nothing on it rather than echoing the drive beside it. */
+	/* A truly empty bus (no HDD, no CD-ROM) keeps zeroed registers
+	   so the controller reads as absent. */
 }
 
 /** Controller state that is not per-drive, plus both drives' signatures. */
@@ -261,6 +284,7 @@ ide_reset_controller_state(void)
 	ide.fdisk = 0;
 	ide.lba_cmd[0] = ide.lba_cmd[1] = 0;
 	ide.discchanged = 0;
+	ide.sense_key = SENSE_NONE;
 	ide.asc = 0;
 	ide_reset_shared_state();
 }
@@ -412,10 +436,22 @@ ide_identify(int drive)
 		sectors = 0x0FFFFFFFU;
 	}
 
+	/* The cylinders that fit the image, as a real drive reports. A host that
+	   trusts CHS over the LBA count otherwise sees 65535 cylinders - 32GB -
+	   whatever the image holds. */
+	uint32_t cylinders = sectors / (uint32_t) (hpc * spt);
+	if (cylinders > 65535) {
+		cylinders = 65535;
+	}
+	if (cylinders == 0) {
+		cylinders = 1;
+	}
+	const uint32_t chs_sectors = cylinders * (uint32_t) (hpc * spt);
+
 	/* Word 0: fixed ATA device */
 	ide.buffer[0] = 0x0040;
 	/* Legacy CHS translation geometry */
-	ide.buffer[1] = 65535; /* Cylinders */
+	ide.buffer[1] = (uint16_t) cylinders;
 	ide.buffer[3] = hpc;   /* Heads */
 	ide.buffer[6] = spt;   /* Sectors per track */
 	ide_padstr((char *) (ide.buffer + 10), "", 20); /* Serial Number */
@@ -427,10 +463,10 @@ ide_identify(int drive)
 	/* Validity bits for words 54-70 and 88 */
 	ide.buffer[53] = 0x0007;
 	ide.buffer[54] = hpc;
-	ide.buffer[55] = 0; /* Current cylinders - translation */
+	ide.buffer[55] = (uint16_t) cylinders; /* Current cylinders */
 	ide.buffer[56] = spt;
-	ide.buffer[57] = (uint16_t) (sectors & 0xFFFF);
-	ide.buffer[58] = (uint16_t) ((sectors >> 16) & 0xFFFF);
+	ide.buffer[57] = (uint16_t) (chs_sectors & 0xFFFF); /* Current CHS capacity */
+	ide.buffer[58] = (uint16_t) ((chs_sectors >> 16) & 0xFFFF);
 	/* Current and total addressable sectors in LBA mode (28-bit) */
 	ide.buffer[60] = (uint16_t) (sectors & 0xFFFF);
 	ide.buffer[61] = (uint16_t) ((sectors >> 16) & 0xFFFF);
@@ -517,6 +553,33 @@ ide_atapi_mode_sense(uint32_t pos)
 }
 
 /**
+ * Write the CD Audio Control mode page (&0E) into the ATAPI buffer: audio
+ * channel 0 to port 0 and channel 1 to port 1, both at full volume, which is
+ * what a drive reports before anyone has set it. Kept out of the "all pages"
+ * reply so that reply stays as RISC OS has always seen it.
+ *
+ * @param pos Offset in the buffer to write the page
+ * @return Offset after the page
+ */
+static uint32_t
+ide_atapi_mode_sense_audio(uint32_t pos)
+{
+	uint8_t *buf = (uint8_t *) ide.buffer;
+
+	buf[pos++] = GPMODE_AUDIO_CTL_PAGE;
+	buf[pos++] = 0x0e;	/* Page length */
+	buf[pos++] = 0x04;	/* IMMED */
+	buf[pos++] = 0; buf[pos++] = 0; buf[pos++] = 0;	/* Reserved */
+	buf[pos++] = 0; buf[pos++] = 0;	/* Obsolete */
+	buf[pos++] = 1; buf[pos++] = 0xff;	/* Port 0: channel 0, full volume */
+	buf[pos++] = 2; buf[pos++] = 0xff;	/* Port 1: channel 1, full volume */
+	buf[pos++] = 0; buf[pos++] = 0;	/* Port 2: muted */
+	buf[pos++] = 0; buf[pos++] = 0;	/* Port 3: muted */
+
+	return pos;
+}
+
+/**
  * Return the logical block address from the current register values
  * (CHS or 28-bit LBA, without any image boot-block offset).
  */
@@ -587,40 +650,73 @@ ide_next_sector(void)
  * @param fh Open file handle
  * @param d drive number
  */
+/**
+ * Read a FileCore boot block from an image and return its disc record's
+ * geometry, if the block is genuine: its check byte must match and the sector
+ * size be one FileCore uses. Anything else at that offset - another
+ * filesystem's data, say - is not a disc record and must not set the geometry.
+ *
+ * @param fh   Open file handle
+ * @param base Image offset of the 512-byte boot block
+ * @param spt  Set to the sectors per track
+ * @param hpc  Set to the heads
+ * @param log2_sec_size Set to log2 of the sector size
+ * @return Non-zero if a valid boot block was found
+ */
+static int
+ide_image_read_boot_block(FILE *fh, off64_t base, int *spt, int *hpc, int *log2_sec_size)
+{
+	uint8_t bb[512];
+	unsigned check = 0;
+	int i;
+
+	if (fseeko64(fh, base, SEEK_SET) != 0 || fread(bb, sizeof(bb), 1, fh) != 1) {
+		return 0;
+	}
+
+	/* FileCore's boot block check: a sum with end-around carry, from the
+	   last data byte down to the first */
+	for (i = 510; i >= 0; i--) {
+		check = (check & 0xff) + (check >> 8) + bb[i];
+	}
+	if ((check & 0xff) != bb[511]) {
+		return 0;
+	}
+
+	/* The disc record is at &1C0 in the boot block */
+	*log2_sec_size = bb[0x1c0];
+	*spt = bb[0x1c1];
+	*hpc = bb[0x1c2];
+	return *log2_sec_size >= 8 && *log2_sec_size <= 10 && *spt != 0 && *hpc != 0;
+}
+
+/**
+ * Given an open harddisc image, attempt to use a heuristic to determine
+ * if the image is one of the 'bugged' (offset by 512 bytes/1 sector)
+ * and also fill in the sectors per track and heads per cylinder values from
+ * the image file (or use defaults if not valid)
+ *
+ * @param fh Open file handle
+ * @param d drive number
+ */
 static void
 ide_image_set_spt_hpc_skip512(FILE *fh, int d)
 {
-	int log2_sec_size;
+	int log2_sec_size = 0;
 
 	ide.skip512[d] = 0;
 
-	// Check Wrong Offset first
-	fseeko64(fh, 0xfc0, SEEK_SET);
-	log2_sec_size = getc(ide.hdfile[d]);
-	ide.spt[d] = getc(ide.hdfile[d]);
-	ide.hpc[d] = getc(ide.hdfile[d]);
-
-	if ((ide.spt[d] == 0 || ide.spt[d] == EOF)
-	    || (ide.hpc[d] == 0 || ide.hpc[d] == EOF))
-	{
-		// Check the correct offset
-		fseeko64(ide.hdfile[d], 0xdc0, SEEK_SET);
-		log2_sec_size = getc(ide.hdfile[d]);
-		ide.spt[d] = getc(ide.hdfile[d]);
-		ide.hpc[d] = getc(ide.hdfile[d]);
-		if ((ide.spt[d] == 0 || ide.spt[d] == EOF)
-		    || (ide.hpc[d] == 0 || ide.hpc[d] == EOF))
-		{
-			// Nothing found at either location, set
-			// sensible defaults
-			ide.spt[d] = 63;
-			ide.hpc[d] = 16;
-		}
-	} else {
+	if (ide_image_read_boot_block(fh, 0xe00, &ide.spt[d], &ide.hpc[d], &log2_sec_size)) {
+		/* Boot block one sector late: a 'bugged' image */
 		ide.skip512[d] = 1;
+	} else if (!ide_image_read_boot_block(fh, 0xc00, &ide.spt[d], &ide.hpc[d], &log2_sec_size)) {
+		/* No FileCore disc here: sensible defaults */
+		ide.spt[d] = 63;
+		ide.hpc[d] = 16;
 	}
-	rpclog("IDE: drive %d: log2_sec_size %d, spt %d, hpc %d\n",
-	    d, log2_sec_size, ide.spt[d], ide.hpc[d]);
+	rpclog("IDE: drive %d: log2_sec_size %d, spt %d, hpc %d%s\n",
+	    d, log2_sec_size, ide.spt[d], ide.hpc[d],
+	    ide.skip512[d] ? " (image offset by one sector)" : "");
 }
 
 static int
@@ -958,6 +1054,24 @@ void writeide(uint16_t addr, uint8_t val)
         //fatal("Bad IDE write %04X %02X\n", addr, val);
 }
 
+/**
+ * The status register as the selected drive reports it.
+ *
+ * A hard disc sets DSC (seek complete) whenever it is not busy: its heads are
+ * on track, and hosts may check for it alongside DRDY. ATAPI gives bit 4
+ * another meaning (SERV), so the CD-ROM's status is left as it is.
+ */
+static uint8_t
+ide_status(void)
+{
+        uint8_t stat = IDE_R.atastat;
+
+        if (ide_drive_is_hdd(ide.drive) && !(stat & BUSY_STAT)) {
+                stat |= SEEK_STAT;
+        }
+        return stat;
+}
+
 uint8_t readide(uint16_t addr)
 {
         const uint8_t *idebufferb = (const uint8_t *) ide.buffer;
@@ -1004,13 +1118,13 @@ uint8_t readide(uint16_t addr)
                 if (!IDE_DRIVE_PRESENT(ide)) {
                         return 0x00; /* No device selected / not present */
                 }
-                return IDE_R.atastat;
+                return ide_status();
 
         case 0x3F6: /* Alternate Status */
                 if (!IDE_DRIVE_PRESENT(ide)) {
                         return 0x00;
                 }
-                return IDE_R.atastat;
+                return ide_status();
         }
 	//fatal("Bad IDE read %04X\n", addr);
 	return 0;
@@ -1032,6 +1146,15 @@ uint16_t readidew(void)
                 if (ide.command == WIN_PACKETCMD && ide.packetstatus==6)
                 {
                         callreadcd();
+                }
+                else if (ide.command == WIN_PACKETCMD)
+                {
+                        /* Data phase over: the drive moves to the status
+                           phase and interrupts, as READ CD's last block
+                           does through callreadcd(). */
+                        IDE_R.atastat = BUSY_STAT;
+                        ide.packetstatus=2;
+                        idecallback=20;
                 }
                 else
                 {
@@ -1088,6 +1211,13 @@ void callbackide(void)
         case WIN_SETFEATURES:
         case WIN_STANDBY:
         case WIN_IDLEIMMEDIATE:
+                if (!IDE_DRIVE_PRESENT(ide)) {
+                        goto abort_cmd;
+                }
+                IDE_R.atastat = READY_STAT;
+                ide_irq_raise();
+                return;
+
         case WIN_CHECKPOWER:
         case WIN_SETMULT:
                 if (IDE_DRIVE_IS_CDROM(ide)) {
@@ -1259,7 +1389,7 @@ void callbackide(void)
                         IDE_R.secount=1;
                         IDE_R.sector=1;
                         IDE_R.cylinder=0xEB14;
-                        ide.drive=IDE_R.head=0;
+                        IDE_R.head=0;
                         goto abort_cmd;
                 }
                 if (!ide_drive_is_hdd(ide.drive)) {
@@ -1290,10 +1420,25 @@ void callbackide(void)
                 else if (ide.packetstatus==2)
                 {
                         IDE_R.atastat = READY_STAT;
+                        IDE_R.secount = 3; /* Interrupt reason: CoD | IO, status phase */
                         ide_irq_raise();
                 }
                 else if (ide.packetstatus==3)
                 {
+                        const int alloc = atapi_allocation_length();
+
+                        if (alloc >= 0 && ide.packlen > alloc) {
+                                ide.packlen = alloc;
+                                IDE_R.cylinder = (uint16_t) alloc;
+                        }
+                        if (ide.packlen == 0) {
+                                /* Nothing wanted: straight to status */
+                                IDE_R.atastat = READY_STAT;
+                                IDE_R.secount = 3;
+                                ide.packetstatus = 0xFF;
+                                ide_irq_raise();
+                                return;
+                        }
                         IDE_R.atastat = DRQ_READY_STAT;
 //                        rpclog("Recieve data packet!\n");
                         ide_irq_raise();
@@ -1339,18 +1484,39 @@ abort_cmd:
   There are a couple of bugs in the CD audio handling.
   */
 
-static void atapi_notready(void)
+/**
+ * Fail the current packet command with CHECK CONDITION, sense ILLEGAL REQUEST.
+ *
+ * @param asc Additional Sense Code saying what was wrong
+ */
+static void atapi_illegal_request(uint8_t asc)
 {
-        /*Medium not present is 02/3A/--*/
-        /*cylprecomp is error number*/
-        /*SENSE/ASC/ASCQ*/
         IDE_R.atastat = READY_STAT | ERR_STAT;    /*CHECK CONDITION*/
-        IDE_R.error = (SENSE_NOT_READY << 4) | ABRT_ERR;
+        IDE_R.error = (SENSE_ILLEGAL_REQUEST << 4) | ABRT_ERR;
         if (ide.discchanged) {
                 IDE_R.error |= MCR_ERR;
         }
         ide.discchanged=0;
-        ide.asc = ASC_MEDIUM_NOT_PRESENT;
+        ide.sense_key = SENSE_ILLEGAL_REQUEST;
+        ide.asc = asc;
+        ide.packetstatus=0x80;
+        idecallback=50;
+}
+
+static void atapi_notready(void)
+{
+        /*SENSE/ASC/ASCQ*/
+        IDE_R.atastat = READY_STAT | ERR_STAT;    /*CHECK CONDITION*/
+        if (ide.discchanged) {
+                IDE_R.error = (SENSE_UNIT_ATTENTION << 4) | ABRT_ERR | MCR_ERR;
+                ide.sense_key = SENSE_UNIT_ATTENTION;
+                ide.asc = ASC_MEDIUM_MAY_HAVE_CHANGED;
+        } else {
+                IDE_R.error = (SENSE_NOT_READY << 4) | ABRT_ERR;
+                ide.sense_key = SENSE_NOT_READY;
+                ide.asc = ASC_MEDIUM_NOT_PRESENT;
+        }
+        ide.discchanged=0;
         ide.packetstatus=0x80;
         idecallback=50;
 }
@@ -1358,6 +1524,58 @@ static void atapi_notready(void)
 void atapi_discchanged(void)
 {
         ide.discchanged=1;
+}
+
+/* The command packet being executed: the reply overwrites it in ide.buffer,
+   but the allocation length is still needed when the data phase starts. */
+static uint8_t atapi_cdb[12];
+
+/**
+ * The most data the host will accept for the current command, from the
+ * allocation length in its packet; -1 for a command without one. A drive never
+ * sends more than this - the host's buffer is that size, and a host that drains
+ * the surplus in word reads can be left a fragment it was never written for.
+ */
+static int
+atapi_allocation_length(void)
+{
+	switch (atapi_cdb[0]) {
+	case GPCMD_REQUEST_SENSE:
+	case GPCMD_INQUIRY:
+		return atapi_cdb[4];
+	case GPCMD_READ_SUBCHANNEL:
+	case GPCMD_READ_TOC_PMA_ATIP:
+	case GPCMD_READ_HEADER:
+	case GPCMD_MODE_SENSE_10:
+		return (atapi_cdb[7] << 8) | atapi_cdb[8];
+	default:
+		return -1;
+	}
+}
+
+/**
+ * Start a data read of 2048-byte blocks: the first block now, the rest one per
+ * data phase through callreadcd().
+ *
+ * @param lba   First block
+ * @param count Number of blocks
+ */
+static void
+atapi_start_read(uint32_t lba, int count)
+{
+        ide.cdlen = count;
+        ide.cdpos = (int) lba;
+        atapi->readsector((uint8_t *) ide.buffer, ide.cdpos);
+
+        ide.cdpos++;
+        ide.cdlen--;
+        if (ide.cdlen>=0) ide.packetstatus=6;
+        else              ide.packetstatus=3;
+        IDE_R.cylinder=2048;
+        IDE_R.secount=2;
+        ide.pos=0;
+        idecallback=60;
+        ide.packlen=2048;
 }
 
 static void atapicommand(void)
@@ -1368,6 +1586,7 @@ static void atapicommand(void)
         int msf;
         int pos=0;
         ide_activity_increment();
+        memcpy(atapi_cdb, idebufferb, sizeof(atapi_cdb));
 //        rpclog("New ATAPI command %02X\n",idebufferb[0]);
                 msf=idebufferb[1]&2;
 
@@ -1387,8 +1606,14 @@ static void atapicommand(void)
                 break;
 
         case GPCMD_REQUEST_SENSE: /* Used by ROS 4+ */
-                /*Will return 18 bytes of 0*/
                 memset(idebufferb,0,512);
+                idebufferb[0] = 0x70;          /* Current errors */
+                idebufferb[2] = ide.sense_key;
+                idebufferb[7] = 10;            /* Additional sense length */
+                idebufferb[12] = ide.asc;      /* ASC */
+                idebufferb[13] = 0;            /* ASCQ */
+                ide.sense_key = SENSE_NONE;
+                ide.asc = 0;
                 ide.packetstatus=3;
                 IDE_R.cylinder=18;
                 IDE_R.secount=2;
@@ -1436,7 +1661,7 @@ static void atapicommand(void)
                 rpclog("Packet data :\n");
                 for (c=0;c<12;c++)
                     rpclog("%02X\n",idebufferb[c]);
-                fatal("IDE: unhandled READ CD flags (see log)");
+                fatal("IDE: unhandled track in READ TOC (see log)");
                 
         case GPCMD_READ_CD:
                 if (!atapi->ready()) { atapi_notready(); return; }
@@ -1444,27 +1669,65 @@ static void atapicommand(void)
                 if (idebufferb[9]!=0x10)
                 {
                         rpclog("Bad flags bits %02X\n",idebufferb[9]);
-                        fatal("IDE: unhandled READ CD sector count (see log)");
+                        fatal("IDE: unhandled READ CD flags (see log)");
                 }
 /*                if (idebufferb[6] || idebufferb[7] || (idebufferb[8]!=1))
                 {
                         rpclog("More than 1 sector!\n");
                         fatal("IDE: unhandled READ HEADER in MSF mode");
                 }*/
-                ide.cdlen=(idebufferb[6]<<16)|(idebufferb[7]<<8)|idebufferb[8];
-                ide.cdpos=(idebufferb[2]<<24)|(idebufferb[3]<<16)|(idebufferb[4]<<8)|idebufferb[5];
-//                rpclog("Read at %08X %08X\n",ide.cdpos,ide.cdpos*2048);
-                atapi->readsector(idebufferb,ide.cdpos);
+                atapi_start_read((idebufferb[2]<<24)|(idebufferb[3]<<16)|(idebufferb[4]<<8)|idebufferb[5],
+                                 (idebufferb[6]<<16)|(idebufferb[7]<<8)|idebufferb[8]);
+                return;
 
-                ide.cdpos++;
-                ide.cdlen--;
-                if (ide.cdlen>=0) ide.packetstatus=6;
-                else              ide.packetstatus=3;
-                IDE_R.cylinder=2048;
+        case GPCMD_READ_10:
+                if (!atapi->ready()) { atapi_notready(); return; }
+                if (idebufferb[7] == 0 && idebufferb[8] == 0) {
+                        ide.packetstatus=2; /* Nothing to transfer */
+                        idecallback=50;
+                        return;
+                }
+                atapi_start_read((idebufferb[2]<<24)|(idebufferb[3]<<16)|(idebufferb[4]<<8)|idebufferb[5],
+                                 (idebufferb[7]<<8)|idebufferb[8]);
+                return;
+
+        case GPCMD_READ_CDVD_CAPACITY: {
+                /* Last block and block size, from the lead-out in the TOC */
+                uint8_t toc[512];
+                uint32_t leadout = 0;
+                const int toclen = atapi->readtoc(toc, 0, 0);
+
+                if (!atapi->ready()) { atapi_notready(); return; }
+                for (c = 4; c + 8 <= toclen; c += 8) {
+                        if (toc[c + 2] == 0xaa) {
+                                leadout = ((uint32_t) toc[c + 4] << 24) | ((uint32_t) toc[c + 5] << 16) |
+                                          ((uint32_t) toc[c + 6] << 8) | toc[c + 7];
+                        }
+                }
+                if (leadout == 0) {
+                        atapi_notready();
+                        return;
+                }
+                leadout--;
+                idebufferb[0] = (uint8_t) (leadout >> 24);
+                idebufferb[1] = (uint8_t) (leadout >> 16);
+                idebufferb[2] = (uint8_t) (leadout >> 8);
+                idebufferb[3] = (uint8_t) leadout;
+                idebufferb[4] = 0; idebufferb[5] = 0;
+                idebufferb[6] = 2048 >> 8; idebufferb[7] = 2048 & 0xff;
+                ide.packetstatus=3;
+                IDE_R.cylinder=8;
                 IDE_R.secount=2;
                 ide.pos=0;
                 idecallback=60;
-                ide.packlen=2048;
+                ide.packlen=8;
+                return;
+        }
+
+        case GPCMD_PREVENT_ALLOW_MEDIUM_REMOVAL:
+                /* Nothing to lock: accept it */
+                ide.packetstatus=2;
+                idecallback=50;
                 return;
                 
         case GPCMD_READ_HEADER:
@@ -1472,7 +1735,7 @@ static void atapicommand(void)
                 if (msf)
                 {
                         rpclog("Read Header MSF!\n");
-                        fatal("IDE: unhandled MODE SENSE page (not 3F, see log)");
+                        fatal("IDE: unhandled READ HEADER in MSF mode");
                 }
                 for (c=0;c<4;c++) idebufferb[c+4]=idebufferb[c+2];
                 idebufferb[0]=1; /*2048 bytes user data*/
@@ -1486,24 +1749,41 @@ static void atapicommand(void)
                 ide.packlen=8;
                 return;
                 
-        case GPCMD_MODE_SENSE_10:
+        case GPCMD_MODE_SENSE_10: {
+                /* Page code only: bits 7:6 select current/changeable/
+                   default/saved values, which this drive reports alike. */
+                const uint8_t page = idebufferb[2] & 0x3f;
+
                 if (!atapi->ready()) { atapi_notready(); return; }
-                if (idebufferb[2] != GPMODE_ALL_PAGES)
+                if (page != GPMODE_ALL_PAGES && page != GPMODE_AUDIO_CTL_PAGE &&
+                    page != GPMODE_R_W_ERROR_PAGE && page != GPMODE_CDROM_PAGE &&
+                    page != GPMODE_CAPABILITIES_PAGE)
                 {
-                        rpclog("Bad mode sense - not 3F\n");
-                        rpclog("Packet data :\n");
-                        for (c=0;c<12;c++)
-                            rpclog("%02X\n",idebufferb[c]);
-                        fatal("IDE: unhandled READ SUBCHANNEL request (see log)");
+                        atapi_illegal_request(ASC_INVALID_FIELD_IN_CDB);
+                        return;
                 }
-                len=(idebufferb[8]|(idebufferb[7]<<8));
-//                rpclog("Mode sense! %i\n",len);
-                for (c=0;c<len;c++) idebufferb[c]=0;
+                memset(idebufferb, 0, 512);
                 /*Set mode parameter header - bytes 0 & 1 are data length (filled out later),
                   byte 2 is media type*/
                 idebufferb[2]=1; /*120mm data CD-ROM*/
 
-                len = ide_atapi_mode_sense(8);
+                if (page == GPMODE_ALL_PAGES) {
+                        len = ide_atapi_mode_sense(8);
+                } else if (page == GPMODE_AUDIO_CTL_PAGE) {
+                        len = ide_atapi_mode_sense_audio(8);
+                } else {
+                        /* One page: build them all after the header, then
+                           keep only the one asked for */
+                        const int end = (int) ide_atapi_mode_sense(8);
+                        int p = 8;
+
+                        while (p < end && (idebufferb[p] & 0x3f) != page) {
+                                p += 2 + idebufferb[p + 1];
+                        }
+                        len = 2 + idebufferb[p + 1];
+                        memmove(&idebufferb[8], &idebufferb[p], (size_t) len);
+                        len += 8;
+                }
 
                 idebufferb[0]=len>>8;
                 idebufferb[1]=len&255;
@@ -1519,6 +1799,7 @@ static void atapicommand(void)
                 ide.packlen=len;
 //        rpclog("Sending packet\n");
         return;
+        }
 
         case GPCMD_MODE_SELECT_10:
                 if (!atapi->ready()) { atapi_notready(); return; }
@@ -1567,7 +1848,7 @@ static void atapicommand(void)
                         for (c=0;c<12;c++)
                             rpclog("%02X\n",idebufferb[c]);
                         arm_dump();
-                        fatal("IDE: unhandled ATAPI command (see log)");
+                        fatal("IDE: unhandled READ SUBCHANNEL format (see log)");
                 }
                 pos=0;
                 idebufferb[pos++]=0;
@@ -1646,6 +1927,7 @@ static void atapicommand(void)
                         IDE_R.error |= MCR_ERR;
                 }
                 ide.discchanged=0;
+                ide.sense_key = SENSE_ILLEGAL_REQUEST;
                 ide.asc = ASC_ILLEGAL_OPCODE;
                 ide.packetstatus=0x80;
                 idecallback=50;

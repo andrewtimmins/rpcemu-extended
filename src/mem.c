@@ -121,6 +121,49 @@ memcache_check_mode(void)
 
 static int vraddrlpos[2], vwaddrlpos[2];
 
+/* Entries installed since the last reset, so a reset visits only those */
+static int vraddrlfill[2], vwaddrlfill[2];
+
+/**
+ * Drop every fast-map entry, read and write, at both privilege levels.
+ *
+ * Called on each guest TLB flush. RISC OS flushes once per page it remaps, so
+ * moving a few MB of memory flushes ~100,000 times; walking only the entries
+ * added since the previous flush keeps that from scanning the whole ring each
+ * time.
+ */
+void
+mem_vaddr_reset(void)
+{
+	int m, k;
+
+	for (m = 0; m < 2; m++) {
+		uintptr_t *rmap = mem_read_map(m);
+		uintptr_t *wmap = mem_write_map(m);
+
+		for (k = 1; k <= vraddrlfill[m]; k++) {
+			const int c = (vraddrlpos[m] - k) & (VADDR_RING_SIZE - 1);
+
+			if (vraddrls[m][c] != 0xffffffff) {
+				rmap[vraddrls[m][c]] = 0xffffffff;
+				vraddrls[m][c] = 0xffffffff;
+				vraddrphys[m][c] = 0xffffffff;
+			}
+		}
+		for (k = 1; k <= vwaddrlfill[m]; k++) {
+			const int c = (vwaddrlpos[m] - k) & (VADDR_RING_SIZE - 1);
+
+			if (vwaddrls[m][c] != 0xffffffff) {
+				wmap[vwaddrls[m][c]] = 0xffffffff;
+				vwaddrls[m][c] = 0xffffffff;
+				vwaddrphys[m][c] = 0xffffffff;
+			}
+		}
+		vraddrlfill[m] = 0;
+		vwaddrlfill[m] = 0;
+	}
+}
+
 /**
  * Initialise memory (called only once on program startup)
  */
@@ -227,6 +270,8 @@ mem_reset(uint32_t ramsize, uint32_t vram_size)
 
 	vraddrlpos[0] = vraddrlpos[1] = 0;
 	vwaddrlpos[0] = vwaddrlpos[1] = 0;
+	vraddrlfill[0] = vraddrlfill[1] = VADDR_RING_SIZE;
+	vwaddrlfill[0] = vwaddrlfill[1] = VADDR_RING_SIZE;
 
 	if (machine.model == Model_Phoebe || machine.model == Model_Kinetic) {
 		/* 30 address bits are decoded (IOMD2 on Phoebe; the Kinetic card
@@ -367,6 +412,9 @@ vradd(uint32_t a, const void *v, uint32_t f, uint32_t p)
 		map[a >> 12] = (uintptr_t) v;
 		vraddrphys[privileged][pos] = p;
 		vraddrlpos[privileged] = (pos + 1) & (VADDR_RING_SIZE - 1);
+		if (vraddrlfill[privileged] < VADDR_RING_SIZE) {
+			vraddrlfill[privileged]++;
+		}
 	}
 
 	return (uintptr_t) v;
@@ -406,6 +454,9 @@ vwadd(uint32_t a, const void *v, uint32_t f, uint32_t p)
 		map[a >> 12] = (uintptr_t) v;
 		vwaddrphys[privileged][pos] = p;
 		vwaddrlpos[privileged] = (pos + 1) & (VADDR_RING_SIZE - 1);
+		if (vwaddrlfill[privileged] < VADDR_RING_SIZE) {
+			vwaddrlfill[privileged]++;
+		}
 	}
 }
 
@@ -447,6 +498,11 @@ mem_phys_read32(uint32_t addr)
 
 			switch (bank) {
 			case 0:
+				/* 03000000-0300ffff is the expansion cards' MEMC space,
+				   16KB a slot for slots 0-3; IOMD is at 03200000. */
+				if ((addr & 0xff0000) == 0) {
+					return podules_read16((addr >> 14) & 3, PODULE_IO_TYPE_MEMC, addr & 0x3fff);
+				}
 				/* IOMD Registers */
 				return iomd_read(addr);
 			case 1:
@@ -603,6 +659,11 @@ mem_phys_read8(uint32_t addr)
 
 			switch (bank) {
 			case 0:
+				/* 03000000-0300ffff is the expansion cards' MEMC space,
+				   16KB a slot for slots 0-3; IOMD is at 03200000. */
+				if ((addr & 0xff0000) == 0) {
+					return podules_read8((addr >> 14) & 3, PODULE_IO_TYPE_MEMC, addr & 0x3fff);
+				}
 				/* IOMD Registers */
 				return iomd_read(addr);
 			case 1:
@@ -1199,6 +1260,12 @@ mem_phys_write32(uint32_t addr, uint32_t val)
 
 			switch (bank) {
 			case 0:
+				/* 03000000-0300ffff is the expansion cards' MEMC space,
+				   16KB a slot for slots 0-3; IOMD is at 03200000. */
+				if ((addr & 0xff0000) == 0) {
+					podules_write16((addr >> 14) & 3, PODULE_IO_TYPE_MEMC, addr & 0x3fff, val >> 16);
+					return;
+				}
 				iomd_write(addr, val);
 				return;
 			case 1:
@@ -1365,6 +1432,12 @@ mem_phys_write8(uint32_t addr, uint8_t val)
 
 			switch (bank) {
 			case 0:
+				/* 03000000-0300ffff is the expansion cards' MEMC space,
+				   16KB a slot for slots 0-3; IOMD is at 03200000. */
+				if ((addr & 0xff0000) == 0) {
+					podules_write8((addr >> 14) & 3, PODULE_IO_TYPE_MEMC, addr & 0x3fff, val);
+					return;
+				}
 				iomd_write(addr, val);
 				return;
 			case 1:
