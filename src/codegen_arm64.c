@@ -313,6 +313,7 @@ static inline void a64_lsr_x_imm(int d, int a, int sh) { addword(0xD3400000u | (
 /* Memory-access encoders. */
 static inline void a64_rorv(int d, int a, int m) { addword(0x1AC02C00u | (m << 16) | (a << 5) | d); } /* ROR Wd,Wn,Wm */
 static inline void a64_ldr_w_regoff(int t, int nn, int m) { addword(0xB8606800u | (m << 16) | (nn << 5) | t); } /* LDR Wt,[Xn,Xm] */
+static inline void a64_ldr_w_reg_lsl2(int t, int nn, int m) { addword(0xB8607800u | (m << 16) | (nn << 5) | t); } /* LDR Wt,[Xn,Xm,LSL#2] */
 static inline void a64_str_w_regoff(int t, int nn, int m) { addword(0xB8206800u | (m << 16) | (nn << 5) | t); } /* STR Wt,[Xn,Xm] */
 static inline void a64_strb_regoff(int t, int nn, int m) { addword(0x38206800u | (m << 16) | (nn << 5) | t); } /* STRB Wt,[Xn,Xm] */
 
@@ -358,7 +359,7 @@ static inline void codegen_jit_executable(void) { }
  * Where execution continues after this block, or NULL if it must go back to the
  * dispatcher.
  *
- * ★ Deliberately C rather than generated code.
+ * ★ The reference version of a lookup that must check what it reads.
  *
  * The lookup used to be open-coded in the block's tail: hash the PC, compare
  * codeblockpc[hash], load codeblocknum[hash], index codeblockaddr with it and
@@ -374,6 +375,11 @@ static inline void codegen_jit_executable(void) { }
  * ABI keeps the fixed base registers (x19-x23) safe across the call, so the
  * successor still inherits the frame and register cache the chain was entered
  * with, as it did before.
+ *
+ * endblock() no longer calls it: it open-codes the same checks in the same
+ * order, including the range check the first open-coded version lacked,
+ * because every block ends there and the call cost more than the lookup. It
+ * stays as the statement of what that code must do.
  *
  * @param r15_cached The block's cached copy of guest R15.
  */
@@ -1489,14 +1495,55 @@ endblock(uint32_t opcode)
 	a64_str_w(A64_X10, A64_X9, 0);
 	a64_b_cond_to(A64_CC_MI, 0);			/* linecyc < 0 -> exit */
 
-	/* Ask jit_chain_next() where to go, and only branch if it says anywhere.
-	   The remaining tests - the pending-event check, the PC hash and whether the
-	   slot really holds this block - are all in there. */
-	a64_mov_w(A64_X0, A64_R15);			/* argument: cached R15 */
-	a64_load_imm64(A64_X9, (uintptr_t) jit_chain_next);
-	a64_blr(A64_X9);
-	a64_cbz_x_to(A64_X0, 0);			/* no successor -> exit */
-	a64_br(A64_X0);
+	/*
+	 * jit_chain_next(), open-coded: every block ends here, and the call cost
+	 * more than the lookup. The same decisions in the same order - no event
+	 * pending, the PC's hash slot must hold this PC, compiled for the current
+	 * 26/32-bit mode, and the block number it gives must be in range before it
+	 * is used as an index. Only x9-x14, which the call this replaces was free
+	 * to destroy, so nothing the successor inherits is disturbed.
+	 */
+	a64_ldr_w(A64_X10, A64_ARM, (uint32_t) offsetof(ARMState, event));
+	a64_load_imm64(A64_X11, 0xff);
+	a64_and(A64_X10, A64_X10, A64_X11);
+	a64_cbnz_w_to(A64_X10, 0);			/* event pending -> exit */
+
+	/* PC = (R15 - 8) & arm.r15_mask, the mask read now rather than baked in */
+	a64_sub_w_imm(A64_X10, A64_R15, 8);
+	a64_ldr_w(A64_X11, A64_ARM, (uint32_t) offsetof(ARMState, r15_mask));
+	a64_and(A64_X9, A64_X10, A64_X11);
+
+	/* hash = (PC >> 2) & 0x7fff */
+	a64_lsr_w_imm(A64_X11, A64_X9, 2);
+	a64_load_imm64(A64_X12, 0x7fff);
+	a64_and(A64_X11, A64_X11, A64_X12);
+
+	/* codeblockpc[hash] must be this PC */
+	a64_load_imm64(A64_X12, (uintptr_t) &codeblockpc[0]);
+	a64_ldr_w_reg_lsl2(A64_X13, A64_X12, A64_X11);
+	a64_subs(A64_ZR, A64_X13, A64_X9);		/* CMP */
+	a64_b_cond_to(A64_CC_NE, 0);			/* other PC -> exit */
+
+	/* codeblockword[hash] must be the current mode */
+	a64_load_imm64(A64_X12, (uintptr_t) &codeblockword[0]);
+	a64_ldrb_reg(A64_X13, A64_X12, A64_X11);
+	a64_load_imm64(A64_X12, (uintptr_t) &jit_word32);
+	a64_ldr_w(A64_X14, A64_X12, 0);
+	a64_subs(A64_ZR, A64_X13, A64_X14);		/* CMP */
+	a64_b_cond_to(A64_CC_NE, 0);			/* other mode -> exit */
+
+	/* num = codeblocknum[hash], which must be below BLOCKS: compared
+	   unsigned, so a negative one fails too */
+	a64_load_imm64(A64_X12, (uintptr_t) &codeblocknum[0]);
+	a64_ldr_w_reg_lsl2(A64_X13, A64_X12, A64_X11);
+	a64_subs_w_imm(A64_ZR, A64_X13, BLOCKS);	/* CMP */
+	a64_b_cond_to(A64_CC_CS, 0);			/* out of range -> exit */
+
+	/* jump to codeblockaddr[num] + block_enter */
+	a64_load_imm64(A64_X12, (uintptr_t) &codeblockaddr[0]);
+	a64_ldr_x_reg(A64_X14, A64_X12, A64_X13);
+	a64_add_x_imm(A64_X14, A64_X14, (uint32_t) block_enter);
+	a64_br(A64_X14);
 
 	/* Block complete: return the cache to executable (a no-op off Apple Silicon)
 	   before the I-cache maintenance below, matching Apple's write-then-execute
